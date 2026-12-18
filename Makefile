@@ -6,7 +6,13 @@ CXX := xcrun -sdk $(SDK) clang++ -O3 -std=c++20 -arch arm64
 INCLUDES := -I native -I src
 LDFLAGS := -lpthread -framework Metal -framework Foundation -framework Accelerate
 
+HAS_METAL := $(shell xcrun --find metal >/dev/null 2>&1 && echo 1 || echo 0)
+
+ifeq ($(HAS_METAL),1)
 all: build/ernie.metallib build/ernie-test build/libernie_metal.dylib
+else
+all: build/ernie-test build/libernie_metal.dylib
+endif
 
 native: build/ernie-test build/libernie_metal.dylib
 
@@ -25,7 +31,13 @@ build/kernels_dspark.air: metal/kernels_dspark.metal metal/common.metal | build
 build/kernels_r2.air: metal/kernels_r2.metal metal/common.metal | build
 	$(METAL) -c metal/kernels_r2.metal -o $@
 
-build/ernie.metallib: build/kernels_ernie.air build/kernels_prefill.air build/kernels_dspark.air build/kernels_r2.air
+build/kernels_r3.air: metal/kernels_r3.metal metal/common.metal | build
+	$(METAL) -c metal/kernels_r3.metal -o $@
+
+build/kernels_r4.air: metal/kernels_r4.metal metal/common.metal | build
+	$(METAL) -c metal/kernels_r4.metal -o $@
+
+build/ernie.metallib: build/kernels_ernie.air build/kernels_prefill.air build/kernels_dspark.air build/kernels_r2.air build/kernels_r3.air build/kernels_r4.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build

@@ -1,38 +1,36 @@
 #!/usr/bin/env bash
-# Foreground launcher for ernie-metal (ERNIE-5.5-Flash-Preview Bare-Metal Metal 4.1 + NAX + DSpark).
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-MODEL_DIR="${MODEL_DIR:-${ERNIE_MODEL_DIR:-$HOME/models/baidu/ERNIE-5.5-Flash-Preview}}"
-PORT="${PORT:-${ERNIE_PORT:-8087}}"
-HOST="${HOST:-${ERNIE_HOST:-0.0.0.0}}"
-MAX_CTX="${MAX_CTX:-${ERNIE_MAX_CTX:-20480}}"
-API_KEY="${API_KEY:-${ERNIE_API_KEY:-}}"
-
-if [[ -z "$API_KEY" && -f "$DIR/.env" ]]; then
-  API_KEY="$(grep -E '^(ERNIE_)?API_KEY=' "$DIR/.env" | head -1 | cut -d= -f2- | tr -d "\"'" || true)"
-fi
-
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  echo "Usage: $0 [server.py options...]"
-  echo "Environment: MODEL_DIR (or ERNIE_MODEL_DIR), HOST, PORT (default 8087), MAX_CTX (default 20480), API_KEY"
-  exit 0
-fi
-
-if [[ -x "$DIR/.venv/bin/python" ]]; then
-  PY="$DIR/.venv/bin/python"
+# Detect host model directory & python venv cleanly on both bottom & tops
+if [ -d "/Users/Shared/ai/models/baidu/ERNIE-5.5-Flash-Preview" ]; then
+  DEFAULT_MODEL="/Users/Shared/ai/models/baidu/ERNIE-5.5-Flash-Preview"
+  DEFAULT_ENV="/Users/Shared/ai/ernie-5.5-flash/.env"
+  FALLBACK_PY="/Users/Shared/ai/ernie-5.5-flash/.venv/bin/python"
 else
-  exec uv --directory "$DIR" run python "$DIR/server.py" \
-    --model-dir "$MODEL_DIR" \
-    --host "$HOST" \
-    --port "$PORT" \
-    --max-ctx "$MAX_CTX" \
-    --api-key "$API_KEY" \
-    "$@"
+  DEFAULT_MODEL="$HOME/apps/ai/models/baidu/ERNIE-5.5-Flash-Preview"
+  DEFAULT_ENV="$HOME/apps/ai/ernie-5.5-flash/.env"
+  FALLBACK_PY="$HOME/apps/ai/ernie-5.5-flash/.venv/bin/python"
 fi
 
-exec "$PY" "$DIR/server.py" \
+if [ -x "$DIR/.venv/bin/python" ]; then
+  DEFAULT_PY="$DIR/.venv/bin/python"
+else
+  DEFAULT_PY="$FALLBACK_PY"
+fi
+
+MODEL_DIR="${ERNIE_MODEL_DIR:-$DEFAULT_MODEL}"
+PORT="${ERNIE_PORT:-8087}"
+HOST="${ERNIE_HOST:-0.0.0.0}"
+MAX_CTX="${ERNIE_MAX_CTX:-20480}"
+
+API_KEY="${OMLX_API_KEY:-${API_KEY:-}}"
+if [ -z "$API_KEY" ] && [ -f "$DEFAULT_ENV" ]; then
+  API_KEY="$(grep -E '^(OMLX_)?API_KEY=' "$DEFAULT_ENV" | head -1 | cut -d= -f2- | tr -d "\"'")"
+fi
+
+exec "$DEFAULT_PY" "$DIR/server.py" \
   --model-dir "$MODEL_DIR" \
   --host "$HOST" \
   --port "$PORT" \

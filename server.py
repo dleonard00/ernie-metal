@@ -645,16 +645,15 @@ def build_app(scheduler: Scheduler, tokenizer: Any, model_name: str, api_key: st
 
 def main():
     parser = argparse.ArgumentParser(description="ERNIE-Metal Bare-Metal Metal 4.1 Server")
-    default_model = os.environ.get("MODEL_DIR") or os.environ.get("ERNIE_MODEL_DIR") or os.path.expanduser("~/models/baidu/ERNIE-5.5-Flash-Preview")
-    parser.add_argument("--model", "--model-dir", dest="model_dir", default=default_model, help="Path to ERNIE-5.5-Flash-Preview model directory")
-    parser.add_argument("--model-name", default=os.environ.get("MODEL_NAME", os.environ.get("ERNIE_MODEL_NAME", "ERNIE-5.5-Flash-Preview")))
+    parser.add_argument("--model-dir", default="/Users/Shared/ai/models/baidu/ERNIE-5.5-Flash-Preview")
+    parser.add_argument("--model-name", default="ERNIE-5.5-Flash-Preview")
     parser.add_argument("--dylib", default=str(Path(__file__).parent / "build" / "libernie_metal.dylib"))
     parser.add_argument("--metallib", default=str(Path(__file__).parent / "build" / "ernie.metallib"))
-    parser.add_argument("--host", default=os.environ.get("HOST", os.environ.get("ERNIE_HOST", "0.0.0.0")))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", os.environ.get("ERNIE_PORT", "8087"))))
-    parser.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX", os.environ.get("ERNIE_MAX_CTX", "20480"))))
-    parser.add_argument("--no-dspark", action="store_true", help="Disable DSpark speculative decoding (pure AR)")
-    parser.add_argument("--api-key", default=os.environ.get("API_KEY", os.environ.get("ERNIE_API_KEY", "")), help="Optional Bearer / x-api-key token")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8087)
+    parser.add_argument("--max-ctx", type=int, default=20480)
+    parser.add_argument("--no-dspark", action="store_true")
+    parser.add_argument("--api-key", default=os.environ.get("OMLX_API_KEY", os.environ.get("API_KEY", "")))
     args = parser.parse_args()
 
     t0 = time.perf_counter()

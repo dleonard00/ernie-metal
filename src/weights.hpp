@@ -263,7 +263,7 @@ struct ErnieWeights {
         fprintf(stderr, "[weights] Indexed %zu tensors in %s\n", idx.tensors.size(), model_dir.c_str());
 
         // Hint total size (~156 GiB backbone, +11 GiB for DSpark)
-        arena.set_total_hint(load_dspark ? (169ull << 30) : (157ull << 30));
+        arena.set_total_hint(load_dspark ? (156ull << 30) : (145ull << 30));
 
         std::vector<CopyJob> jobs;
         std::vector<VhaJob> vha_jobs;

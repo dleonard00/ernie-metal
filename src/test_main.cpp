@@ -23,10 +23,7 @@ static void print_layer_summary(const char* label, const uint16_t* hc_bf16, uint
 }
 
 int main(int argc, char** argv) {
-    const char* env_model = std::getenv("MODEL_DIR");
-    if (!env_model || !env_model[0]) env_model = std::getenv("ERNIE_MODEL_DIR");
-    std::string model_dir = env_model ? std::string(env_model)
-        : (std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/models/baidu/ERNIE-5.5-Flash-Preview");
+    std::string model_dir = "/Users/Shared/ai/models/baidu/ERNIE-5.5-Flash-Preview";
     std::string metallib  = "build/ernie.metallib";
     bool do_layers = false;
     bool do_dspark = false;
@@ -155,10 +152,10 @@ int main(int argc, char** argv) {
                 }
             }
             const auto& st = eng.dspark_stats();
-            printf("  [DSPARK %-22s] first_diff=%2d | %6.2f tok/s | emit=%.2f/cyc prop=%.2f acc=%.1f%% | draft=%.2fms ver=%.2fms\n",
+            printf("  [DSPARK %-22s] first_diff=%2d | %6.2f tok/s | emit=%.2f/cyc prop=%.2f acc=%.1f%% | draft=%.2fms ver=%.2fms (tree=%llu/%llu br1=%llu)\n",
                    ct.name, first_diff, n_new / dt, st.mean_emit(),
                    st.cycles ? (double)st.proposed / st.cycles : 0.0, st.accept_pct(),
-                   st.draft_ms / st.cycles, st.verify_ms / st.cycles);
+                   st.draft_ms / st.cycles, st.verify_ms / st.cycles, (unsigned long long)st.tree_cycles, (unsigned long long)st.cycles, (unsigned long long)st.br1_wins);
         }
 
         // Test c4 Adaptive Batched DSpark (4 concurrent streams!) with exact parity vs AR!
