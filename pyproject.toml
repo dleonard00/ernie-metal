@@ -1,0 +1,12 @@
+[project]
+name = "ernie-metal"
+version = "2.0.0"
+description = "Bare-metal C++20 / Metal 4.1 + NAX inference engine for ERNIE-5.5-Flash-Preview"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "transformers>=4.50.0",
+    "tokenizers>=0.21.0",
+    "httpx>=0.28.0",
+]

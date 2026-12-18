@@ -1,0 +1,255 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "engine.hpp"
+
+using namespace ernie;
+
+static void print_layer_summary(const char* label, const uint16_t* hc_bf16, uint32_t tok_idx) {
+    const uint16_t* p = hc_bf16 + (size_t)tok_idx * 4 * 4096;
+    double ss = 0.0;
+    for (size_t i = 0; i < 4 * 4096; ++i) {
+        double v = bf16_to_f32(p[i]);
+        ss += v * v;
+    }
+    printf("  %-18s norm=%.4f s0[:4]=[%.4f, %.4f, %.4f, %.4f]\n",
+           label, std::sqrt(ss),
+           bf16_to_f32(p[0]), bf16_to_f32(p[1]), bf16_to_f32(p[2]), bf16_to_f32(p[3]));
+}
+
+int main(int argc, char** argv) {
+    const char* env_model = std::getenv("MODEL_DIR");
+    if (!env_model || !env_model[0]) env_model = std::getenv("ERNIE_MODEL_DIR");
+    std::string model_dir = env_model ? std::string(env_model)
+        : (std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") + "/models/baidu/ERNIE-5.5-Flash-Preview");
+    std::string metallib  = "build/ernie.metallib";
+    bool do_layers = false;
+    bool do_dspark = false;
+    bool do_prof_r2 = false;
+    int gen_steps = 32;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--metallib") == 0 && i + 1 < argc) metallib = argv[++i];
+        else if (std::strcmp(argv[i], "--layers") == 0) do_layers = true;
+        else if (std::strcmp(argv[i], "--dspark") == 0) do_dspark = true;
+        else if (std::strcmp(argv[i], "--profile-r2") == 0) do_prof_r2 = true;
+        else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) gen_steps = std::atoi(argv[++i]);
+    }
+
+    ErnieEngine eng;
+    if (!eng.init(model_dir, metallib, 20480u, do_dspark)) {
+        fprintf(stderr, "Engine init failed!\n");
+        return 1;
+    }
+
+    // Exact 48-token "prose" prompt from /tmp/ernie55_golden_ref.npz
+    // We read prompt_ids from stdin or file if provided, or use a quick helper binary file
+    std::vector<int32_t> prompt_ids;
+    FILE* fp = std::fopen("/tmp/ernie55_prompt_ids.bin", "rb");
+    if (fp) {
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        prompt_ids.resize(sz / 4);
+        std::fread(prompt_ids.data(), 4, prompt_ids.size(), fp);
+        std::fclose(fp);
+    } else {
+        prompt_ids = {2, 7, 18492, 1401, 11};
+    }
+
+    printf("Prompt length: %zu\n", prompt_ids.size());
+
+    if (do_layers) {
+        for (int l : {0, 1, 7, 42}) {
+            eng.reset_kv();
+            eng.forward_tokens(prompt_ids.data(), (uint32_t)prompt_ids.size(), false, l);
+            char lbl[32];
+            std::snprintf(lbl, sizeof(lbl), "prefill L%2d last:", l);
+            print_layer_summary(lbl, eng.last_hc_bf16(), (uint32_t)prompt_ids.size() - 1u);
+        }
+    }
+
+    eng.reset_kv();
+    double t_pf0 = now_s();
+    int32_t tok = eng.prefill(prompt_ids);
+    double t_pf = now_s() - t_pf0;
+
+    // Print top-5 logits after prefill
+    const float* lg = eng.last_logits();
+    std::vector<int32_t> idx(ErnieConfig::VOCAB_SIZE);
+    for (int i = 0; i < ErnieConfig::VOCAB_SIZE; ++i) idx[i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+    printf("Prefill %.1f ms -> top5: ", t_pf * 1000.0);
+    for (int i = 0; i < 5; ++i) printf("(%d, %.4f) ", idx[i], lg[idx[i]]);
+    printf("\n");
+
+    std::vector<int32_t> gen;
+    gen.push_back(tok);
+
+    // Warmup 2 steps, then time remaining steps
+    double t_dec_start = 0.0;
+    double gpu_ms_sum = 0.0;
+    int timed_steps = 0;
+    for (int s = 0; s < gen_steps; ++s) {
+        if (s == 2) t_dec_start = now_s();
+        MMCommitTiming tm{};
+        tok = eng.forward_tokens(&tok, 1u, true, -1, &tm);
+        gen.push_back(tok);
+        if (s >= 2) {
+            gpu_ms_sum += (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+            timed_steps++;
+        }
+    }
+    double t_dec = now_s() - t_dec_start;
+
+    printf("First %zu greedy tokens: [", std::min<size_t>(26, gen.size()));
+    for (size_t i = 0; i < std::min<size_t>(26, gen.size()); ++i) {
+        printf("%s%d", i ? ", " : "", gen[i]);
+    }
+    printf("]\n");
+    printf("[AR DECODE] %d steps in %.3fs -> %.2f tok/s (wall %.2f ms/tok, gpu %.2f ms/tok)\n",
+           timed_steps, t_dec, timed_steps / t_dec,
+           (t_dec * 1000.0) / timed_steps, gpu_ms_sum / timed_steps);
+
+    if (do_dspark && eng.has_dspark()) {
+        struct CfgTest { const char* name; bool q8; bool prune; int blk; float temp; };
+        CfgTest tests[] = {
+            {"BF16 fixed K=6 T=0.0",   false, false, 7, 0.0f},
+            {"Q8_0 fixed K=6 T=0.0",   true,  false, 7, 0.0f},
+            {"Q8_0 Bayes K<=6 T=0.0",  true,  true,  7, 0.0f},
+            {"Q8_0 fixed K=6 T=0.6",   true,  false, 7, 0.6f},
+            {"Q8_0 Bayes K<=6 T=0.6",  true,  true,  7, 0.6f},
+        };
+        for (const auto& ct : tests) {
+            eng.dspark_cfg().sample_from_anchor = true;
+            eng.dspark_cfg().use_multimax = false;
+            eng.dspark_cfg().use_markov = true;
+            eng.dspark_cfg().use_q8_draft = ct.q8;
+            eng.dspark_cfg().adaptive_prune = ct.prune;
+            eng.dspark_cfg().rope_base = 8000000.0f;
+            eng.dspark_cfg().window_size = 128u;
+            eng.dspark_cfg().block_size = ct.blk;
+            eng.dspark_stats().reset();
+            eng.bayes_pruner().reset();
+
+            int32_t anc = eng.prefill(prompt_ids, true);
+            std::vector<int32_t> ds_gen;
+            ds_gen.push_back(anc);
+            uint64_t rng = 0x123456789ABCDEF0ull;
+            double t0 = now_s();
+            while ((int)ds_gen.size() < 192) {
+                anc = eng.dspark_step_slot(0, anc, ct.temp, ct.temp > 0.0f ? 20 : 0, 0.95f, rng, ds_gen);
+            }
+            double dt = now_s() - t0;
+            int n_new = (int)ds_gen.size() - 1;
+            int first_diff = -1;
+            if (ct.temp <= 0.0f) {
+                int check_n = std::min<int>((int)gen.size(), (int)ds_gen.size());
+                for (int i = 0; i < check_n; ++i) {
+                    if (gen[i] != ds_gen[i]) { first_diff = i; break; }
+                }
+            }
+            const auto& st = eng.dspark_stats();
+            printf("  [DSPARK %-22s] first_diff=%2d | %6.2f tok/s | emit=%.2f/cyc prop=%.2f acc=%.1f%% | draft=%.2fms ver=%.2fms\n",
+                   ct.name, first_diff, n_new / dt, st.mean_emit(),
+                   st.cycles ? (double)st.proposed / st.cycles : 0.0, st.accept_pct(),
+                   st.draft_ms / st.cycles, st.verify_ms / st.cycles);
+        }
+
+        // Test c4 Adaptive Batched DSpark (4 concurrent streams!) with exact parity vs AR!
+        for (int m_cap : {12, 16, 20, 24}) {
+            eng.dspark_cfg().use_q8_draft = true;
+            eng.dspark_cfg().adaptive_prune = true;
+            eng.dspark_cfg().c4_max_draft = 4;
+            eng.dspark_cfg().c4_m_cap = m_cap;
+            eng.dspark_stats().reset();
+            eng.bayes_pruner().reset();
+
+            int32_t slots[4] = {0, 1, 2, 3};
+            int32_t anchors[4];
+            float temps[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            int32_t top_ks[4] = {1, 1, 1, 1};
+            float top_ps[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            uint64_t rngs[4] = {1, 2, 3, 4};
+            std::vector<int32_t> gens[4];
+            for (int b = 0; b < 4; ++b) {
+                eng.reset_slot(b);
+                uint32_t dummy_c = 0;
+                double dummy_ms = 0.0;
+                anchors[b] = eng.prefill_slot_cached(b, prompt_ids, true, 0.0f, 1, 1.0f, rngs[b], &dummy_c, &dummy_ms);
+                gens[b].push_back(anchors[b]);
+            }
+            double t0 = now_s();
+            int total_new = 0;
+            for (int cyc = 0; cyc < 40; ++cyc) {
+                int32_t em[32], cnts[4], new_anc[4];
+                eng.dspark_batch_step_adaptive(slots, anchors, temps, top_ks, top_ps, rngs, 4u, em, cnts, new_anc);
+                for (int b = 0; b < 4; ++b) {
+                    for (int j = 0; j < cnts[b]; ++j) gens[b].push_back(em[b * 8 + j]);
+                    total_new += cnts[b];
+                    anchors[b] = new_anc[b];
+                }
+            }
+            double dt = now_s() - t0;
+            int worst_diff = -1;
+            for (int b = 0; b < 4; ++b) {
+                int cn = std::min<int>((int)gen.size(), (int)gens[b].size());
+                for (int i = 0; i < cn; ++i) if (gen[i] != gens[b][i]) { worst_diff = i; break; }
+            }
+            const auto& st = eng.dspark_stats();
+            printf("  [c4 ADAPTIVE m_cap=%2d T=0.0] first_diff=%2d | %6.2f agg tok/s | emit=%.2f/slot/cyc acc=%.1f%% | draft=%.2fms ver=%.2fms\n",
+                   m_cap, worst_diff, (double)total_new / dt,
+                   (double)total_new / 160.0, st.accept_pct(),
+                   st.draft_ms / 40.0, st.verify_ms / 40.0);
+        }
+        eng.profile_verify_b7();
+        if (do_prof_r2) eng.profile_r2_all();
+        return 0;
+    }
+    if (do_prof_r2) {
+        eng.profile_r2_all();
+        // Also measure 4K and 16K cold prefill!
+        for (int plen : {4096, 16384}) {
+            std::vector<int32_t> pf(plen);
+            for (int i = 0; i < plen; ++i) pf[i] = prompt_ids[i % prompt_ids.size()];
+            double t0 = now_s();
+            eng.prefill(pf);
+            double dt = now_s() - t0;
+            printf("[%dK PREFILL] %d tok in %.3fs -> %.1f tok/s\n", plen / 1024, plen, dt, (double)plen / dt);
+        }
+        return 0;
+    }
+
+    // Measure B=7 verify pass time (exact DSpark block_size=7 target verify!)
+    {
+        int32_t v_ids[7] = {2029, 4481, 1543, 19008, 1583, 1461, 13028};
+        double best_v = 1e9;
+        for (int r = 0; r < 5; ++r) {
+            eng.reset_kv();
+            eng.forward_tokens(prompt_ids.data(), (uint32_t)prompt_ids.size(), false);
+            MMCommitTiming tm{};
+            double t0 = now_s();
+            eng.forward_tokens(v_ids, 7u, true, -1, &tm);
+            double ms = (now_s() - t0) * 1000.0;
+            if (ms < best_v) best_v = ms;
+        }
+        printf("[B=7 VERIFY] best wall = %.2f ms (if 4.5 tok/cyc -> %.1f tok/s, 5.5 tok/cyc -> %.1f tok/s)\n",
+               best_v, 4500.0 / (best_v + 4.0), 5500.0 / (best_v + 4.0));
+    }
+
+    // Measure 4096-token cold prefill throughput!
+    {
+        std::vector<int32_t> pf4k(4096);
+        for (int i = 0; i < 4096; ++i) pf4k[i] = prompt_ids[i % prompt_ids.size()];
+        double t0 = now_s();
+        eng.prefill(pf4k);
+        double dt = now_s() - t0;
+        printf("[4K PREFILL] 4096 tok in %.3fs -> %.1f tok/s\n", dt, 4096.0 / dt);
+    }
+    return 0;
+}
