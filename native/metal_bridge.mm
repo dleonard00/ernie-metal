@@ -43,10 +43,11 @@ static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) 
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 static constexpr int NUM_BANKS = 3; // 0: layers 0..31 (~168 GiB), 1: layers 32..63 (~163 GiB), 2: dspark (~24 GiB)
 
-static constexpr int MAX_LIBS = 8;
+static constexpr int MAX_LIBS = 10;
 
 struct MMContext {
     id<MTLDevice> device;
+    id<NSObject> latency_activity;
     id<MTLLibrary> libraries[MAX_LIBS];
     int num_libraries;
     id<MTL4CommandQueue> queues[NUM_BANKS];
@@ -118,7 +119,8 @@ MMContext* mm_init(const char* metallib_path) {
                     @"kernels_dspark.metal",
                     @"kernels_r2.metal",
                     @"kernels_r3.metal",
-                    @"kernels_r4.metal"
+                    @"kernels_r4.metal",
+                    @"kernels_r5.metal"
                 ];
                 NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
                 for (NSString* kf in kFiles) {
@@ -220,6 +222,9 @@ MMContext* mm_init(const char* metallib_path) {
 
         MMContext* ctx = new MMContext();
         ctx->device = dev;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityLatencyCritical | NSActivityUserInitiated | NSActivityIdleSystemSleepDisabled)
+                              reason:@"ERNIE-Metal Metal 4.1 low-latency inference"];
         ctx->num_libraries = num_libs;
         for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = libs[i];
         for (int b = 0; b < NUM_BANKS; ++b) {
@@ -311,6 +316,10 @@ void mm_destroy(MMContext* ctx) {
         ctx->event = nil;
         for (int i = 0; i < MAX_LIBS; ++i) ctx->libraries[i] = nil;
         ctx->num_libraries = 0;
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         ctx->device = nil;
         delete ctx;
     }
@@ -541,6 +550,18 @@ MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
         out->simd_width = (uint32_t)pso.threadExecutionWidth;
         return out;
     }
+}
+
+int mm_pipelines_create_batch(MMContext* ctx, const char* const* fn_names, MMPipeline** out_pipes, int count) {
+    if (!ctx || ctx->num_libraries <= 0 || !fn_names || !out_pipes || count <= 0) return -1;
+    for (int i = 0; i < count; ++i) out_pipes[i] = nullptr;
+    __block int failed = 0;
+    dispatch_apply((size_t)count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t idx) {
+        MMPipeline* p = mm_pipeline_create(ctx, fn_names[idx]);
+        out_pipes[idx] = p;
+        if (!p) __sync_fetch_and_add(&failed, 1);
+    });
+    return failed == 0 ? 0 : -1;
 }
 
 void mm_pipeline_destroy(MMPipeline* pipe) {

@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -232,6 +233,7 @@ struct ErnieWeights {
         void* dst = nullptr;
         size_t expected_bytes = 0;
         enum Kind { RAW, TRANSPOSE_F32_16384x24, TRANSPOSE_F32_16384x4, BF16_TO_F32, TRANSPOSE_BF16_256xV } kind = RAW;
+        size_t slab_idx = 0;
     };
 
     struct VhaJob {
@@ -250,12 +252,16 @@ struct ErnieWeights {
         void* dst = nullptr;
     };
 
-    bool load(const std::string& model_dir, MetalArena& arena, MMPipeline* first_touch_pso, bool load_dspark = false) {
-        SafetensorsIndex idx;
-        if (!idx.load_directory(model_dir)) {
-            fprintf(stderr, "[weights] FATAL: failed to open safetensors index in %s\n", model_dir.c_str());
-            return false;
+    bool load(const std::string& model_dir, MetalArena& arena, MMPipeline* first_touch_pso,
+              bool load_dspark = false, const SafetensorsIndex* preloaded_idx = nullptr) {
+        SafetensorsIndex local_idx;
+        if (!preloaded_idx) {
+            if (!local_idx.load_directory(model_dir)) {
+                fprintf(stderr, "[weights] FATAL: failed to open safetensors index in %s\n", model_dir.c_str());
+                return false;
+            }
         }
+        const SafetensorsIndex& idx = preloaded_idx ? *preloaded_idx : local_idx;
         auto find_ti = [&](const std::string& k) -> const TensorInfo* {
             auto it = idx.tensors.find(k);
             return (it == idx.tensors.end()) ? nullptr : &it->second;
@@ -273,7 +279,7 @@ struct ErnieWeights {
 
         auto alloc_raw = [&](const std::string& key, size_t nbytes, CopyJob::Kind kind = CopyJob::RAW) -> Slice {
             Slice s = arena.alloc(nbytes);
-            jobs.push_back(CopyJob{key, s.cpu_ptr, nbytes, kind});
+            jobs.push_back(CopyJob{key, s.cpu_ptr, nbytes, kind, arena.slab_index_of(s.buf)});
             return s;
         };
 
@@ -357,14 +363,20 @@ struct ErnieWeights {
             uint8_t* p3s = (uint8_t*)m.exp_w3_s.cpu_ptr;
             uint8_t* p2w = (uint8_t*)m.exp_w2_w.cpu_ptr;
             uint8_t* p2s = (uint8_t*)m.exp_w2_s.cpu_ptr;
+            size_t si_1w = arena.slab_index_of(m.exp_w1_w.buf);
+            size_t si_1s = arena.slab_index_of(m.exp_w1_s.buf);
+            size_t si_3w = arena.slab_index_of(m.exp_w3_w.buf);
+            size_t si_3s = arena.slab_index_of(m.exp_w3_s.buf);
+            size_t si_2w = arena.slab_index_of(m.exp_w2_w.buf);
+            size_t si_2s = arena.slab_index_of(m.exp_w2_s.buf);
             for (int e = 0; e < ErnieConfig::NUM_EXPERTS; ++e) {
                 std::string ep = mp + ".experts." + std::to_string(e);
-                jobs.push_back(CopyJob{ep + ".w1.weight",           p1w + e * EXP_W_BYTES, EXP_W_BYTES, CopyJob::RAW});
-                jobs.push_back(CopyJob{ep + ".w1.weight_scale_inv", p1s + e * EXP_S_BYTES, EXP_S_BYTES, CopyJob::RAW});
-                jobs.push_back(CopyJob{ep + ".w3.weight",           p3w + e * EXP_W_BYTES, EXP_W_BYTES, CopyJob::RAW});
-                jobs.push_back(CopyJob{ep + ".w3.weight_scale_inv", p3s + e * EXP_S_BYTES, EXP_S_BYTES, CopyJob::RAW});
-                jobs.push_back(CopyJob{ep + ".w2.weight",           p2w + e * EXP_W_BYTES, EXP_W_BYTES, CopyJob::RAW});
-                jobs.push_back(CopyJob{ep + ".w2.weight_scale_inv", p2s + e * EXP_S_BYTES, EXP_S_BYTES, CopyJob::RAW});
+                jobs.push_back(CopyJob{ep + ".w1.weight",           p1w + e * EXP_W_BYTES, EXP_W_BYTES, CopyJob::RAW, si_1w});
+                jobs.push_back(CopyJob{ep + ".w1.weight_scale_inv", p1s + e * EXP_S_BYTES, EXP_S_BYTES, CopyJob::RAW, si_1s});
+                jobs.push_back(CopyJob{ep + ".w3.weight",           p3w + e * EXP_W_BYTES, EXP_W_BYTES, CopyJob::RAW, si_3w});
+                jobs.push_back(CopyJob{ep + ".w3.weight_scale_inv", p3s + e * EXP_S_BYTES, EXP_S_BYTES, CopyJob::RAW, si_3s});
+                jobs.push_back(CopyJob{ep + ".w2.weight",           p2w + e * EXP_W_BYTES, EXP_W_BYTES, CopyJob::RAW, si_2w});
+                jobs.push_back(CopyJob{ep + ".w2.weight_scale_inv", p2s + e * EXP_S_BYTES, EXP_S_BYTES, CopyJob::RAW, si_2s});
             }
         };
 
@@ -444,11 +456,17 @@ struct ErnieWeights {
             }
         }
 
+        auto t_now = []() -> double {
+            using clock = std::chrono::steady_clock;
+            return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+        };
+        double tw0 = t_now();
         fprintf(stderr, "[weights] Allocated %.2f GiB across %zu slabs; running GPU UltraFusion first-touch...\n",
                 (double)arena.total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0), arena.num_slabs());
         arena.commit_and_first_touch(first_touch_pso);
+        double tw_ft = t_now();
 
-        // 4. Group raw copy jobs by shard file for optimal sequential pread across 16 threads!
+        // 4. Group raw copy jobs by shard file for optimal sequential Direct-DMA pread across 16 threads!
         std::unordered_map<std::string, std::vector<const CopyJob*>> by_file;
         std::vector<std::string> files;
         for (const auto& j : jobs) {
@@ -481,6 +499,11 @@ struct ErnieWeights {
                         break;
                     }
                     SafetensorsIndex::configure_direct_io(fd);
+                    uint64_t fsz = 0;
+                    {
+                        struct stat st{};
+                        if (::fstat(fd, &st) == 0 && st.st_size > 0) fsz = (uint64_t)st.st_size;
+                    }
                     auto& flist = by_file[path];
                     std::sort(flist.begin(), flist.end(), [&](const CopyJob* a, const CopyJob* b) {
                         return find_ti(a->key)->file_offset < find_ti(b->key)->file_offset;
@@ -493,12 +516,12 @@ struct ErnieWeights {
                                         j->key.c_str(), (unsigned long long)ti->nbytes, j->expected_bytes);
                                 ok.store(false); break;
                             }
-                            if (!SafetensorsIndex::pread_exact(fd, j->dst, ti->nbytes, ti->file_offset, bounce)) {
+                            if (!SafetensorsIndex::pread_exact(fd, j->dst, ti->nbytes, ti->file_offset, bounce, fsz)) {
                                 ok.store(false); break;
                             }
                         } else {
                             tmp.resize(ti->nbytes);
-                            if (!SafetensorsIndex::pread_exact(fd, tmp.data(), ti->nbytes, ti->file_offset, bounce)) {
+                            if (!SafetensorsIndex::pread_exact(fd, tmp.data(), ti->nbytes, ti->file_offset, bounce, fsz)) {
                                 ok.store(false); break;
                             }
                             if (j->kind == CopyJob::TRANSPOSE_F32_16384x24) {
@@ -534,8 +557,9 @@ struct ErnieWeights {
         }
         for (auto& w : workers) w.join();
         if (!ok.load()) return false;
+        double tw_pr = t_now();
 
-        // 5. Small auxiliary jobs (alpha_pre/post/res, VHA mix, MLA kv_b_proj split)
+        // 5. Parallel auxiliary jobs (alpha_pre/post/res, VHA mix, MLA kv_b_proj split)
         auto read_tensor_bytes = [&](const std::string& key, std::vector<uint8_t>& out) -> bool {
             const TensorInfo* ti = find_ti(key);
             if (!ti) { fprintf(stderr, "[weights] FATAL: missing %s\n", key.c_str()); return false; }
@@ -547,61 +571,78 @@ struct ErnieWeights {
             return r;
         };
 
-        std::vector<uint8_t> b1, b2;
-        for (const auto& sc : sc3_jobs) {
-            float vals[3];
-            if (!read_tensor_bytes(sc.k_pre, b1)) return false;
-            std::memcpy(&vals[0], b1.data(), 4);
-            if (!read_tensor_bytes(sc.k_post, b1)) return false;
-            std::memcpy(&vals[1], b1.data(), 4);
-            if (!read_tensor_bytes(sc.k_res, b1)) return false;
-            std::memcpy(&vals[2], b1.data(), 4);
-            std::memcpy(sc.dst, vals, 12);
-        }
-
-        for (const auto& vj : vha_jobs) {
-            if (!read_tensor_bytes(vj.key_u, b1) || !read_tensor_bytes(vj.key_v, b2)) return false;
-            const uint16_t* U = (const uint16_t*)b1.data(); // [64, 16]
-            const uint16_t* V = (const uint16_t*)b2.data(); // [64, 16]
-            uint16_t* dst = (uint16_t*)vj.dst;              // [64, 64]
-            for (int r = 0; r < 64; ++r) {
-                for (int c = 0; c < 64; ++c) {
-                    float s = (r == c) ? 1.0f : 0.0f;
-                    for (int k = 0; k < 16; ++k)
-                        s += bf16_to_f32(V[r * 16 + k]) * bf16_to_f32(U[c * 16 + k]);
-                    dst[r * 64 + c] = f32_to_bf16(s);
+        std::atomic<bool> aux_ok{true};
+        std::vector<std::thread> aux_ths;
+        // Thread group A: 6 MLA kv_b_proj FP8->BF16 dequant+split jobs in parallel (1 thread per MLA layer!)
+        for (size_t ki = 0; ki < kvb_jobs.size(); ++ki) {
+            aux_ths.emplace_back([&, ki]() {
+                const auto& kj = kvb_jobs[ki];
+                std::vector<uint8_t> lb1, lb2;
+                if (!read_tensor_bytes(kj.key_w, lb1) || !read_tensor_bytes(kj.key_s, lb2)) {
+                    aux_ok.store(false); return;
                 }
-            }
-        }
-
-        for (const auto& kj : kvb_jobs) {
-            if (!read_tensor_bytes(kj.key_w, b1) || !read_tensor_bytes(kj.key_s, b2)) return false;
-            const uint8_t* W = b1.data();         // [28672, 512] FP8
-            const float* S = (const float*)b2.data(); // [224, 4] F32
-            uint16_t* eq = (uint16_t*)kj.dst_embed_q; // [64, 512, 192]
-            uint16_t* un = (uint16_t*)kj.dst_unembed; // [64, 256, 512]
-            for (int h = 0; h < 64; ++h) {
-                int row_base = h * 448;
-                // K part: 192 rows -> transpose to embed_q[h, 512, 192]
-                for (int r = 0; r < 192; ++r) {
-                    int gr = row_base + r;
-                    for (int c = 0; c < 512; ++c) {
-                        float sc = S[(gr >> 7) * 4 + (c >> 7)];
-                        float val = fp8_e4m3fn_to_f32(W[(size_t)gr * 512 + c]) * sc;
-                        eq[((size_t)h * 512 + c) * 192 + r] = f32_to_bf16(val);
+                const uint8_t* W = lb1.data();            // [28672, 512] FP8
+                const float* S = (const float*)lb2.data(); // [224, 4] F32
+                uint16_t* eq = (uint16_t*)kj.dst_embed_q; // [64, 512, 192]
+                uint16_t* un = (uint16_t*)kj.dst_unembed; // [64, 256, 512]
+                // Build fast 256-entry FP8 E4M3FN -> float LUT per thread!
+                float fp8_lut[256];
+                for (int b = 0; b < 256; ++b) fp8_lut[b] = fp8_e4m3fn_to_f32((uint8_t)b);
+                for (int h = 0; h < 64; ++h) {
+                    int row_base = h * 448;
+                    for (int r = 0; r < 192; ++r) {
+                        int gr = row_base + r;
+                        const uint8_t* wr = W + (size_t)gr * 512;
+                        const float* sr = S + (gr >> 7) * 4;
+                        for (int c = 0; c < 512; ++c) {
+                            eq[((size_t)h * 512 + c) * 192 + r] = f32_to_bf16(fp8_lut[wr[c]] * sr[c >> 7]);
+                        }
+                    }
+                    for (int r = 0; r < 256; ++r) {
+                        int gr = row_base + 192 + r;
+                        const uint8_t* wr = W + (size_t)gr * 512;
+                        const float* sr = S + (gr >> 7) * 4;
+                        uint16_t* dst_r = un + ((size_t)h * 256 + r) * 512;
+                        for (int c = 0; c < 512; ++c) {
+                            dst_r[c] = f32_to_bf16(fp8_lut[wr[c]] * sr[c >> 7]);
+                        }
                     }
                 }
-                // V part: 256 rows -> unembed_out[h, 256, 512]
-                for (int r = 0; r < 256; ++r) {
-                    int gr = row_base + 192 + r;
-                    for (int c = 0; c < 512; ++c) {
-                        float sc = S[(gr >> 7) * 4 + (c >> 7)];
-                        float val = fp8_e4m3fn_to_f32(W[(size_t)gr * 512 + c]) * sc;
-                        un[((size_t)h * 256 + r) * 512 + c] = f32_to_bf16(val);
+            });
+        }
+        // Thread B: sc3_jobs + vha_jobs in parallel with kvb_jobs!
+        aux_ths.emplace_back([&]() {
+            std::vector<uint8_t> lb1, lb2;
+            for (const auto& sc : sc3_jobs) {
+                float vals[3];
+                if (!read_tensor_bytes(sc.k_pre, lb1)) { aux_ok.store(false); return; }
+                std::memcpy(&vals[0], lb1.data(), 4);
+                if (!read_tensor_bytes(sc.k_post, lb1)) { aux_ok.store(false); return; }
+                std::memcpy(&vals[1], lb1.data(), 4);
+                if (!read_tensor_bytes(sc.k_res, lb1)) { aux_ok.store(false); return; }
+                std::memcpy(&vals[2], lb1.data(), 4);
+                std::memcpy(sc.dst, vals, 12);
+            }
+            for (const auto& vj : vha_jobs) {
+                if (!read_tensor_bytes(vj.key_u, lb1) || !read_tensor_bytes(vj.key_v, lb2)) {
+                    aux_ok.store(false); return;
+                }
+                const uint16_t* U = (const uint16_t*)lb1.data();
+                const uint16_t* V = (const uint16_t*)lb2.data();
+                uint16_t* dst = (uint16_t*)vj.dst;
+                for (int r = 0; r < 64; ++r) {
+                    for (int c = 0; c < 64; ++c) {
+                        float s = (r == c) ? 1.0f : 0.0f;
+                        for (int k = 0; k < 16; ++k)
+                            s += bf16_to_f32(V[r * 16 + k]) * bf16_to_f32(U[c * 16 + k]);
+                        dst[r * 64 + c] = f32_to_bf16(s);
                     }
                 }
             }
-        }
+        });
+        for (auto& th : aux_ths) th.join();
+        if (!aux_ok.load()) return false;
+        double tw_aux = t_now();
 
         // 6. Parallel Q8_0 packing of draft-only lm_head & markov_w2 (~0.15s across 16 cores; target stays 100% BF16!)
         if (dspark.loaded) {
@@ -647,6 +688,9 @@ struct ErnieWeights {
             pack_q8_0((const uint16_t*)dspark.markov_w2.cpu_ptr, (int8_t*)dspark.markov_w2_q8_w.cpu_ptr,
                       (uint16_t*)dspark.markov_w2_q8_s.cpu_ptr, ErnieConfig::VOCAB_SIZE, 256);
         }
+        double tw_end = t_now();
+        fprintf(stderr, "[weights] Timing: first_touch=%.2fs pread=%.2fs aux=%.2fs q8=%.2fs\n",
+                tw_ft - tw0, tw_pr - tw_ft, tw_aux - tw_pr, tw_end - tw_aux);
 
         return true;
     }

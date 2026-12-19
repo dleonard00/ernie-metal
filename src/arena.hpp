@@ -118,6 +118,47 @@ public:
         };
     }
 
+    void commit_residency() {
+        mm_residency_commit(ctx_);
+    }
+
+    size_t slab_index_of(const MMBuffer* buf) const {
+        for (size_t i = 0; i < slabs_.size(); ++i) {
+            if (slabs_[i] == buf) return i;
+        }
+        return 0;
+    }
+
+    void first_touch_slab(size_t i, MMPipeline* first_touch_pso, MMArgTable* at) {
+        if (!first_touch_pso || i >= slabs_.size()) return;
+        size_t used = offsets_[i];
+        if (used == 0) return;
+        struct FirstTouchParams {
+            uint64_t num_u64;
+            uint32_t num_pages;
+            uint32_t num_tgs;
+        };
+        uint64_t num_u64 = used / 8ull;
+        uint32_t num_pages = static_cast<uint32_t>((used + 16383ull) / 16384ull);
+        uint32_t num_tgs = (num_pages + 255u) / 256u;
+        FirstTouchParams p{num_u64, num_pages, num_tgs};
+
+        mm_cmd_set_bank(ctx_, slab_banks_[i]);
+        mm_cmd_begin(ctx_);
+        mm_cmd_use_buf(ctx_, slabs_[i]);
+        mm_enc_begin(ctx_);
+        mm_enc_set_pipeline(ctx_, first_touch_pso);
+        uint64_t p_addr = mm_push_constants(ctx_, &p, sizeof(p));
+        mm_argtable_set_addr(at, 0, mm_buf_gpu_addr(slabs_[i]));
+        mm_argtable_set_addr(at, 1, p_addr);
+        mm_enc_set_argtable(ctx_, at);
+        mm_enc_dispatch_tg(ctx_, num_tgs, 1, 1, 256, 1, 1);
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+    }
+
+    MMContext* ctx() const { return ctx_; }
+
     // Commit residency set AND fault every 16 KiB page from the GPU in UltraFusion striped order
     // BEFORE CPU pread touches the pages (prevents single-die NUMA bias on 19x 16 GiB slabs!).
     void commit_and_first_touch(MMPipeline* first_touch_pso) {
@@ -125,31 +166,8 @@ public:
         if (!first_touch_pso || slabs_.empty()) return;
 
         MMArgTable* at = mm_argtable_create(ctx_, 4);
-        struct FirstTouchParams {
-            uint64_t num_u64;
-            uint32_t num_pages;
-            uint32_t num_tgs;
-        };
         for (size_t i = 0; i < slabs_.size(); ++i) {
-            size_t used = offsets_[i];
-            if (used == 0) continue;
-            uint64_t num_u64 = used / 8ull;
-            uint32_t num_pages = static_cast<uint32_t>((used + 16383ull) / 16384ull);
-            uint32_t num_tgs = (num_pages + 255u) / 256u;
-            FirstTouchParams p{num_u64, num_pages, num_tgs};
-
-            mm_cmd_set_bank(ctx_, slab_banks_[i]);
-            mm_cmd_begin(ctx_);
-            mm_cmd_use_buf(ctx_, slabs_[i]);
-            mm_enc_begin(ctx_);
-            mm_enc_set_pipeline(ctx_, first_touch_pso);
-            uint64_t p_addr = mm_push_constants(ctx_, &p, sizeof(p));
-            mm_argtable_set_addr(at, 0, mm_buf_gpu_addr(slabs_[i]));
-            mm_argtable_set_addr(at, 1, p_addr);
-            mm_enc_set_argtable(ctx_, at);
-            mm_enc_dispatch_tg(ctx_, num_tgs, 1, 1, 256, 1, 1);
-            mm_enc_end(ctx_);
-            mm_cmd_submit_and_wait(ctx_, nullptr);
+            first_touch_slab(i, first_touch_pso, at);
         }
         mm_cmd_set_bank(ctx_, 0);
         mm_argtable_destroy(at);

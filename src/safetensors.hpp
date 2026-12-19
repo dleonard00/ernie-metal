@@ -1,10 +1,13 @@
 #pragma once
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -123,7 +126,8 @@ public:
     std::unordered_map<std::string, TensorInfo> tensors;
     std::vector<std::string> shard_files;
 
-    bool parse_shard_header(const std::string& file_path) {
+    bool parse_shard_header_into(const std::string& file_path,
+                                 std::vector<std::pair<std::string, TensorInfo>>& out_list) {
         int fd = ::open(file_path.c_str(), O_RDONLY);
         if (fd < 0) {
             fprintf(stderr, "[safetensors] Cannot open %s\n", file_path.c_str());
@@ -193,11 +197,18 @@ public:
                 }
                 info.file_offset = data_base + info.data_offset_start;
                 info.nbytes = info.data_offset_end - info.data_offset_start;
-                tensors[key] = std::move(info);
+                out_list.emplace_back(std::move(key), std::move(info));
             }
             mini_json::skip_ws(hdr, i);
             if (i < hdr.size() && hdr[i] == ',') ++i;
         }
+        return true;
+    }
+
+    bool parse_shard_header(const std::string& file_path) {
+        std::vector<std::pair<std::string, TensorInfo>> list;
+        if (!parse_shard_header_into(file_path, list)) return false;
+        for (auto& kv : list) tensors[std::move(kv.first)] = std::move(kv.second);
         return true;
     }
 
@@ -238,8 +249,33 @@ public:
             mini_json::skip_ws(txt, pos);
             if (pos < txt.size() && txt[pos] == ',') ++pos;
         }
-        for (const auto& sf : shard_files) {
-            if (!parse_shard_header(sf)) return false;
+        size_t nf = shard_files.size();
+        std::vector<std::vector<std::pair<std::string, TensorInfo>>> per_shard(nf);
+        std::atomic<size_t> next_sf{0};
+        std::atomic<bool> ok{true};
+        int nt = std::min<int>(16, std::max<int>(1, (int)nf));
+        std::vector<std::thread> ths;
+        ths.reserve((size_t)nt);
+        for (int t = 0; t < nt; ++t) {
+            ths.emplace_back([&]() {
+                while (true) {
+                    size_t i = next_sf.fetch_add(1);
+                    if (i >= nf || !ok.load()) break;
+                    per_shard[i].reserve(4096);
+                    if (!parse_shard_header_into(shard_files[i], per_shard[i])) {
+                        ok.store(false);
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        if (!ok.load()) return false;
+        size_t total = 0;
+        for (const auto& v : per_shard) total += v.size();
+        tensors.reserve(total + 1024);
+        for (auto& v : per_shard) {
+            for (auto& kv : v) tensors.emplace(std::move(kv.first), std::move(kv.second));
         }
         return true;
     }
@@ -272,12 +308,15 @@ public:
     }
 
     // 16 KiB-aligned Direct-DMA pread into dst (zero UBC page cache pollution!).
-    static bool pread_exact(int fd, void* dst, size_t nbytes, uint64_t offset, AlignedBounce& bounce) {
+    static bool pread_exact(int fd, void* dst, size_t nbytes, uint64_t offset, AlignedBounce& bounce,
+                            uint64_t known_file_size = 0) {
         if (nbytes == 0) return true;
         if (!bounce.ptr || bounce.cap < 32768u) return false;
-        struct stat st{};
-        uint64_t file_size = 0;
-        if (::fstat(fd, &st) == 0 && st.st_size > 0) file_size = (uint64_t)st.st_size;
+        uint64_t file_size = known_file_size;
+        if (file_size == 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && st.st_size > 0) file_size = (uint64_t)st.st_size;
+        }
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < nbytes) {

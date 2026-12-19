@@ -72,6 +72,42 @@ int32_t ernie_slot_prefill(
     return 0;
 }
 
+int32_t ernie_prefill_batch_cold(
+    void* handle, const int32_t* slots,
+    const int32_t* flat_prompts, const uint32_t* lens, int32_t B_slots,
+    const float* temps, const int32_t* top_ks, const float* top_ps, const uint64_t* seeds,
+    int32_t* first_toks_out
+) {
+    if (!handle || B_slots <= 0 || B_slots > (int32_t)ernie::ErnieEngine::MAX_SLOTS) return -1;
+    auto* h = static_cast<ErnieHandle*>(handle);
+    const int32_t* ptrs[ernie::ErnieEngine::MAX_SLOTS];
+    uint64_t rngs[ernie::ErnieEngine::MAX_SLOTS];
+    uint32_t off = 0u;
+    for (int i = 0; i < B_slots; ++i) {
+        int s = slots[i];
+        if (s < 0 || s >= (int)ernie::ErnieEngine::MAX_SLOTS || lens[i] == 0u || lens[i] >= h->eng.max_ctx()) return -2;
+        ptrs[i] = flat_prompts + off;
+        off += lens[i];
+        auto& r = h->rt[s];
+        r.active = true;
+        r.temp = temps[i];
+        r.top_k = top_ks[i];
+        r.top_p = top_ps[i];
+        r.rng = seeds[i] ? seeds[i] : (0x9E3779B97F4A7C15ull ^ (uint64_t)lens[i] ^ ((uint64_t)s << 32));
+        rngs[i] = r.rng;
+    }
+    if (!h->eng.prefill_batch_cold(slots, ptrs, lens, (uint32_t)B_slots, h->eng.has_dspark(),
+                                   temps, top_ks, top_ps, rngs, first_toks_out)) {
+        return -3;
+    }
+    for (int i = 0; i < B_slots; ++i) {
+        int s = slots[i];
+        h->rt[s].cur_tok = first_toks_out[i];
+        h->rt[s].rng = rngs[i];
+    }
+    return 0;
+}
+
 void ernie_slot_save_prefix(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)ernie::ErnieEngine::MAX_SLOTS) return;
     static_cast<ErnieHandle*>(handle)->eng.commit_pending_prefix_snapshot(slot);

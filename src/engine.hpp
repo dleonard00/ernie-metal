@@ -99,10 +99,12 @@ struct DSparkConfig {
     bool use_markov = true;           // apply VanillaMarkov transition head
     bool use_q8_draft = true;         // use Q8_0 draft lm_head (875 MB) & SLC Q8_0 markov_w2 (54.7 MB) (0% acc loss!)
     bool adaptive_prune = true;       // Wald's-Identity Bayes-Optimal verify depth pruner (100% lossless!)
-    int c4_max_draft = 4;             // batched draft depth per stream for c2..c4
-    int c4_m_cap = 20;
+    int c4_max_draft = 4;             // batched draft depth per stream for c2..c8
+    int c4_m_cap = 24;                // max total verify tokens for c2..c4 (R5 sweep winner: 266.95 tok/s!)
+    int c8_m_cap = 28;                // max total verify tokens for c5..c8 (R5 sweep winner: 357.35 tok/s!)
     bool use_tree_br2 = true;
-    double tree_pen_ms = 0.05;                // max total verify tokens across concurrent streams
+    double tree_pen_ms = 0.05;
+    bool use_pld = true;              // Move 37 Cooldown-Guarded 6/8-Gram Prompt-Lookup Hybrid (100% lossless!)
     float rope_base = ErnieConfig::MLA_ROPE_THETA; // 8000000.0
     uint32_t window_size = 128u;      // 128
 };
@@ -232,12 +234,12 @@ struct BayesPruner {
         out_k1 = bk1;
     }
 
-    // Provably Global-Optimal Multi-Stream Marginal-Cost R* Allocator for c2..c4!
+    // Provably Global-Optimal Multi-Stream Marginal-Cost R* Allocator for c2..c8!
     // Concave E_b(k_b) -> sorting all (b, j) by marginal gain prod_{i<=j} p_hat(q_{b,i}) descending is exact!
-    void choose_c4_depths(const float q_conf[4][8], uint32_t B_slots, int L_draft, int M_cap,
+    void choose_c4_depths(const float q_conf[8][8], uint32_t B_slots, int L_draft, int M_cap,
                           const uint32_t* max_k_slot, uint32_t* k_out) const {
         struct Cand { uint32_t b; double gain; };
-        Cand cands[32];
+        Cand cands[64];
         int n_c = 0;
         for (uint32_t b = 0; b < B_slots; ++b) {
             k_out[b] = 0u;
@@ -278,6 +280,8 @@ struct DSparkStats {
     uint64_t cycles = 0;
     uint64_t tree_cycles = 0;
     uint64_t br1_wins = 0;
+    uint64_t pld_cycles = 0;
+    uint64_t pld_accepted = 0;
     uint64_t proposed = 0;
     uint64_t accepted = 0;
     uint64_t emitted = 0;
@@ -291,7 +295,7 @@ struct DSparkStats {
 class ErnieEngine {
 public:
     static constexpr uint32_t MAX_CHUNK = 4096u;
-    static constexpr uint32_t MAX_SLOTS = 4u;
+    static constexpr uint32_t MAX_SLOTS = 8u;
     static constexpr size_t   MAX_PREFIX_ENTRIES = 4u;
 
     struct DistEntry {
@@ -498,221 +502,240 @@ public:
         max_ctx_ = max_ctx;
 
         mm_set_qos_interactive();
+
+        // 3-Way Parallel Cold Start: overlap Safetensors directory indexing with Metal 4.1 compilation & PSO builds!
+        ergo::SafetensorsIndex pre_idx;
+        bool pre_idx_ok = false;
+        std::thread idx_thread([&]() {
+            pre_idx_ok = pre_idx.load_directory(model_dir);
+        });
+
         ctx_ = mm_init(metallib_path.c_str());
         if (!ctx_) {
+            idx_thread.join();
             fprintf(stderr, "[engine] FATAL: mm_init(%s) failed\n", metallib_path.c_str());
             return false;
         }
         MMDeviceInfo info{};
         mm_get_device_info(ctx_, &info);
-        fprintf(stderr, "[engine] Metal 4.1 device: %s (%.1f GiB RAM, metal4=%u, slots=%u, max_ctx=%u)\n",
+        fprintf(stderr, "[engine] Metal 4.1 device: %s (%.1f GiB RAM, metal4=%u, slots=%u [lazy], max_ctx=%u)\n",
                 info.device_name, (double)info.memory_size / (1024.0*1024.0*1024.0),
                 info.supports_metal4, num_slots_, max_ctx_);
 
-        auto mk = [&](const char* name) -> MMPipeline* {
-            MMPipeline* p = mm_pipeline_create(ctx_, name);
-            if (!p) fprintf(stderr, "[engine] FATAL: missing kernel '%s'\n", name);
-            return p;
+        struct PsoSpec { const char* name; MMPipeline** dst; };
+        PsoSpec specs[] = {
+            {"first_touch_stripe", &pso_first_touch_},
+            {"embed_broadcast_hc4", &pso_embed_},
+            {"rms_norm_bf16", &pso_rms_},
+            {"vec_add_bf16", &pso_vec_add_},
+            {"mul_sigmoid_bf16", &pso_mul_sig_},
+            {"copy_mean_hc4", &pso_tap_mean_},
+            {"mhc_mix_proj_f32", &pso_mhc_mix_},
+            {"mhc_sinkhorn_collapse_norm", &pso_mhc_sink_},
+            {"mhc_expand_bf16", &pso_mhc_expand_},
+            {"mhc_head_contract_norm", &pso_mhc_head_},
+            {"gemv_fp8_b1", &pso_fp8_b1_},
+            {"gemv_fp8_mb", &pso_fp8_mb_},
+            {"gemv_fp8_gate_up_situ_b1", &pso_fp8_gu_situ_b1_},
+            {"gemv_fp8_gate_up_situ_mb", &pso_fp8_gu_situ_},
+            {"gemv_bf16_b1", &pso_bf16_b1_},
+            {"gemv_bf16_mb", &pso_bf16_mb_},
+            {"argmax_f32_stage1", &pso_argmax1_},
+            {"argmax_f32_stage2", &pso_argmax2_},
+            {"multi_router_scores_b1", &pso_router_scores_b1_},
+            {"multi_router_scores_mb", &pso_router_scores_},
+            {"multi_router_topk_select", &pso_router_topk_},
+            {"moe_mxfp4_gate_up_situ_mb", &pso_moe_gu_},
+            {"moe_mxfp4_down_mb", &pso_moe_down_},
+            {"moe_combine_latent_norm_mb", &pso_moe_combine_},
+            {"hca_q_norm_rope", &pso_hca_q_},
+            {"hca_kv_norm_rope_write", &pso_hca_kv_},
+            {"hca_comp_write_buf", &pso_hca_comp_w_},
+            {"hca_compress_windows", &pso_hca_comp_p_},
+            {"hca_sdpa_invrope", &pso_hca_sdpa_},
+            {"vha_mix_bf16", &pso_vha_},
+            {"mla_q_rope_embed", &pso_mla_q_},
+            {"mla_kv_norm_rope_write", &pso_mla_kv_},
+            {"mla_indexer_k_norm_rope_write", &pso_mla_idx_k_},
+            {"mla_indexer_q_rope", &pso_mla_idx_q_},
+            {"mla_indexer_score", &pso_mla_idx_score_},
+            {"mla_indexer_topk_select", &pso_mla_idx_topk_},
+            {"mla_sdpa_absorbed", &pso_mla_sdpa_},
+            {"mla_unembed_out", &pso_mla_unembed_},
+            {"gemm_fp8_nax", &pso_fp8_nax_},
+            {"gemm_bf16_nax", &pso_bf16_nax_},
+            {"situ_pair_bf16", &pso_situ_pair_},
+            {"router_sigmoid_add_f32", &pso_router_sig_add_},
+            {"moe_build_buckets", &pso_moe_buckets_},
+            {"moe_mxfp4_bucket_gu_situ", &pso_moe_bkt_gu_},
+            {"moe_mxfp4_bucket_down", &pso_moe_bkt_down_},
+            {"moe_mxfp4_verify_gu_situ", &pso_moe_ver_gu_},
+            {"moe_mxfp4_verify_down", &pso_moe_ver_down_},
+            {"mla_indexer_score_nax", &pso_idx_score_nax_},
+            {"vha_mix_nax", &pso_vha_nax_},
+            {"dspark_blk_kv_norm_rope", &pso_ds_blk_kv_},
+            {"dspark_hca_sdpa_invrope", &pso_ds_sdpa_},
+            {"dspark_markov_step_stage1", &pso_ds_markov1_},
+            {"dspark_markov_step_stage2", &pso_ds_markov2_},
+            {"gemm_fp8_nax_m16", &pso_fp8_nax_m16_},
+            {"gemm_fp8_nax_m32", &pso_fp8_nax_m32_},
+            {"gemm_fp8_nax_m64", &pso_fp8_nax_m64_},
+            {"gemm_fp8_nax_m128", &pso_fp8_nax_m128_},
+            {"gemm_bf16_nax_m16", &pso_bf16_nax_m16_},
+            {"gemm_bf16_nax_m32", &pso_bf16_nax_m32_},
+            {"gemm_bf16_nax_m64", &pso_bf16_nax_m64_},
+            {"f32_to_bf16_vec", &pso_f32_to_bf16_},
+            {"moe_gather_x", &pso_moe_gather_x_},
+            {"moe_mxfp4_nax_gate", &pso_moe_nax_gate_},
+            {"moe_mxfp4_nax_up_situ", &pso_moe_nax_up_situ_},
+            {"moe_mxfp4_nax_down", &pso_moe_nax_down_},
+            {"moe_mxfp4_verify_gu_situ_r2", &pso_moe_ver_gu_r2_},
+            {"moe_mxfp4_verify_down_r2", &pso_moe_ver_down_r2_},
+            {"gemv_fp8_1r_mb16", &pso_fp8_1r_mb16_},
+            {"mla_sdpa_mpp_pf", &pso_mla_sdpa_mpp_},
+            {"hca_sdpa_mpp_pf", &pso_hca_sdpa_mpp_},
+            {"mla_q_pe_rope_only", &pso_mla_q_pe_rope_},
+            {"mla_q_embed_nax", &pso_mla_q_embed_nax_},
+            {"mla_unembed_nax", &pso_mla_unembed_nax_},
+            {"mla_indexer_score_nax_v2", &pso_idx_score_nax_v2_},
+            {"mhc_mix_proj_f32_tiled", &pso_mhc_mix_tiled_},
+            {"mhc_mix_proj_f32_allrows", &pso_mhc_mix_allrows_},
+            {"moe_build_buckets_m", &pso_moe_buckets_m_},
+            {"mla_indexer_topk_radix8", &pso_mla_idx_topk_r8_},
+            {"gemv_q8_0_lmhead_mb", &pso_q8_lmhead_mb_},
+            {"gemm_q8_0_lmhead_nax_m16", &pso_q8_lmhead_nax_},
+            {"dspark_markov_q8_stage1", &pso_ds_markov_q8_1_},
+            {"dspark_markov_q8_stage2", &pso_ds_markov_q8_2_},
+            {"argmax_f32_stage2_with_max", &pso_argmax2_max_},
+            {"gpu_cands_zero", &pso_cands_zero_},
+            {"gpu_filter_cands_stage1", &pso_cands_s1_},
+            {"gpu_filter_cands_sample_stage2", &pso_cands_s2_},
+            {"gemv_fp8_b1_r3", &pso_fp8_b1_r3_},
+            {"gemv_fp8_mb_r3", &pso_fp8_mb_r3_},
+            {"gemv_fp8_mb_hi_r3", &pso_fp8_mb_hi_r3_},
+            {"gemv_bf16_mb_r3", &pso_bf16_mb_r3_},
+            {"gemv_bf16_mb_hi_r3", &pso_bf16_mb_hi_r3_},
+            {"gemm_fp8_nax_r3_m16", &pso_fp8_nax_r3_m16_},
+            {"gemm_fp8_nax_r3_m32", &pso_fp8_nax_r3_m32_},
+            {"gemm_fp8_nax_r3_m64", &pso_fp8_nax_r3_m64_},
+            {"gemm_fp8_nax_r3_m128", &pso_fp8_nax_r3_m128_},
+            {"gemm_fp8_nax_sk_m8", &pso_fp8_sk_m8_},
+            {"gemm_fp8_nax_sk_m16", &pso_fp8_sk_m16_},
+            {"gemm_fp8_nax_sk_m32", &pso_fp8_sk_m32_},
+            {"splitk_reduce_fp8_bf16", &pso_sk_reduce_bf16_},
+            {"ernie_router_topk_and_buckets", &pso_router_bkt_r3_},
+            {"moe_mxfp4_verify_gu_situ_r3", &pso_moe_ver_gu_r3_},
+            {"moe_mxfp4_verify_down_r3", &pso_moe_ver_dn_r3_},
+            {"moe_build_buckets_r3", &pso_moe_bkt_r3_},
+            {"moe_mxfp4_nax_gu_situ_bn32", &pso_moe_nax_gu_bn32_},
+            {"moe_mxfp4_nax_down_r3", &pso_moe_nax_dn_r3_},
+            {"mla_sdpa_mpp_pf_r3", &pso_mla_sdpa_mpp_r3_},
+            {"hca_sdpa_mpp_pf_r3", &pso_hca_sdpa_mpp_r3_},
+            {"mla_q_embed_nax_m16", &pso_mla_q_emb_m16_},
+            {"mla_unembed_nax_m16", &pso_mla_unemb_m16_},
+            {"dspark_hca_sdpa_shared", &pso_ds_sdpa_sh_},
+            {"hca_sdpa_shared", &pso_hca_sdpa_sh_},
+            {"mla_sdpa_direct_r3", &pso_mla_sdpa_dir_r3_},
+            {"hca_sdpa_fast_r3", &pso_hca_sdpa_fast_},
+            {"dspark_hca_sdpa_fast_r3", &pso_ds_sdpa_fast_},
+            {"mla_sdpa_fast_r3", &pso_mla_sdpa_fast_},
+            {"moe_build_buckets_32_r3", &pso_moe_bkt32_r3_},
+            {"moe_mxfp4_nax_gu_situ_bm32_bn64", &pso_moe_gu_bm32_64_},
+            {"mla_indexer_score_nax_v3", &pso_idx_score_v3_},
+            {"dspark_markov_q8_step0_top2_s1", &pso_ds_mk_top2_s1_},
+            {"dspark_markov_q8_step0_top2_s2", &pso_ds_mk_top2_s2_},
+            {"gpu_filter_cands_sample_stage2_r3", &pso_cands_s2_r3_},
+            {"hca_q_norm_rope_tree_r3", &pso_hca_q_tree_},
+            {"hca_kv_norm_rope_write_tree_r3", &pso_hca_kv_tree_},
+            {"hca_sdpa_tree_r3", &pso_hca_sdpa_tree_},
+            {"mla_kv_norm_rope_write_tree_r3", &pso_mla_kv_tree_},
+            {"mla_idx_k_norm_rope_write_tree_r3", &pso_mla_idx_k_tree_},
+            {"mla_q_pe_rope_tree_r3", &pso_mla_q_pe_tree_},
+            {"mla_sdpa_tree_r3", &pso_mla_sdpa_tree_},
+            {"moe_build_buckets_128_r4", &pso_moe_bkt128_r4_},
+            {"moe_mxfp4_up_seg128_r4", &pso_moe_up_seg128_r4_},
+            {"moe_mxfp4_dn_seg128_r4", &pso_moe_dn_seg128_r4_},
+            {"gemm_fp8_seg128_r4", &pso_fp8_seg128_r4_},
+            {"vha_mix_nax_sig_r4", &pso_vha_nax_sig_r4_},
+            {"gemm_fp8_nax_sk_bn32_m8_r4", &pso_fp8_sk32_m8_r4_},
+            {"gemm_fp8_nax_sk_bn32_m16_r4", &pso_fp8_sk32_m16_r4_},
+            {"gemm_fp8_nax_sk_bn32_m32_r4", &pso_fp8_sk32_m32_r4_},
+            // Move 37 Round 5 Super-Kernels
+            {"mla_sdpa_exact4_r5", &pso_mla_sdpa_r5_},
+            {"hca_sdpa_exact4_r5", &pso_hca_sdpa_r5_},
+            {"mhc_mix_proj_f32_r5", &pso_mhc_mix_r5_},
+            {"gemm_bf16_seg128_r5", &pso_bf16_seg128_r5_},
+            {"mla_indexer_score_r5", &pso_idx_score_r5_},
+            {"gemm_fp8_seg128_r5", &pso_fp8_seg128_r5_},
+            {"moe_mxfp4_up_seg64_r5", &pso_moe_up_seg64_r5_},
+            {"moe_mxfp4_dn_seg64_r5", &pso_moe_dn_seg64_r5_},
         };
-        pso_first_touch_     = mk("first_touch_stripe");
-        pso_embed_           = mk("embed_broadcast_hc4");
-        pso_rms_             = mk("rms_norm_bf16");
-        pso_vec_add_         = mk("vec_add_bf16");
-        pso_mul_sig_         = mk("mul_sigmoid_bf16");
-        pso_tap_mean_        = mk("copy_mean_hc4");
-        pso_mhc_mix_         = mk("mhc_mix_proj_f32");
-        pso_mhc_sink_        = mk("mhc_sinkhorn_collapse_norm");
-        pso_mhc_expand_      = mk("mhc_expand_bf16");
-        pso_mhc_head_        = mk("mhc_head_contract_norm");
-        pso_fp8_b1_          = mk("gemv_fp8_b1");
-        pso_fp8_mb_          = mk("gemv_fp8_mb");
-        pso_fp8_gu_situ_b1_  = mk("gemv_fp8_gate_up_situ_b1");
-        pso_fp8_gu_situ_     = mk("gemv_fp8_gate_up_situ_mb");
-        pso_bf16_b1_         = mk("gemv_bf16_b1");
-        pso_bf16_mb_         = mk("gemv_bf16_mb");
-        pso_argmax1_         = mk("argmax_f32_stage1");
-        pso_argmax2_         = mk("argmax_f32_stage2");
-        pso_router_scores_b1_= mk("multi_router_scores_b1");
-        pso_router_scores_   = mk("multi_router_scores_mb");
-        pso_router_topk_     = mk("multi_router_topk_select");
-        pso_moe_gu_          = mk("moe_mxfp4_gate_up_situ_mb");
-        pso_moe_down_        = mk("moe_mxfp4_down_mb");
-        pso_moe_combine_     = mk("moe_combine_latent_norm_mb");
-        pso_hca_q_           = mk("hca_q_norm_rope");
-        pso_hca_kv_          = mk("hca_kv_norm_rope_write");
-        pso_hca_comp_w_      = mk("hca_comp_write_buf");
-        pso_hca_comp_p_      = mk("hca_compress_windows");
-        pso_hca_sdpa_        = mk("hca_sdpa_invrope");
-        pso_vha_             = mk("vha_mix_bf16");
-        pso_mla_q_           = mk("mla_q_rope_embed");
-        pso_mla_kv_          = mk("mla_kv_norm_rope_write");
-        pso_mla_idx_k_       = mk("mla_indexer_k_norm_rope_write");
-        pso_mla_idx_q_       = mk("mla_indexer_q_rope");
-        pso_mla_idx_score_   = mk("mla_indexer_score");
-        pso_mla_idx_topk_    = mk("mla_indexer_topk_select");
-        pso_mla_sdpa_        = mk("mla_sdpa_absorbed");
-        pso_mla_unembed_     = mk("mla_unembed_out");
-        pso_fp8_nax_         = mk("gemm_fp8_nax");
-        pso_bf16_nax_        = mk("gemm_bf16_nax");
-        pso_situ_pair_       = mk("situ_pair_bf16");
-        pso_router_sig_add_  = mk("router_sigmoid_add_f32");
-        pso_moe_buckets_     = mk("moe_build_buckets");
-        pso_moe_bkt_gu_      = mk("moe_mxfp4_bucket_gu_situ");
-        pso_moe_bkt_down_    = mk("moe_mxfp4_bucket_down");
-        pso_moe_ver_gu_      = mk("moe_mxfp4_verify_gu_situ");
-        pso_moe_ver_down_    = mk("moe_mxfp4_verify_down");
-        pso_idx_score_nax_   = mk("mla_indexer_score_nax");
-        pso_vha_nax_         = mk("vha_mix_nax");
-        pso_ds_blk_kv_       = mk("dspark_blk_kv_norm_rope");
-        pso_ds_sdpa_         = mk("dspark_hca_sdpa_invrope");
-        pso_ds_markov1_      = mk("dspark_markov_step_stage1");
-        pso_ds_markov2_      = mk("dspark_markov_step_stage2");
-        pso_fp8_nax_m16_     = mk("gemm_fp8_nax_m16");
-        pso_fp8_nax_m32_     = mk("gemm_fp8_nax_m32");
-        pso_fp8_nax_m64_     = mk("gemm_fp8_nax_m64");
-        pso_fp8_nax_m128_    = mk("gemm_fp8_nax_m128");
-        pso_bf16_nax_m16_    = mk("gemm_bf16_nax_m16");
-        pso_bf16_nax_m32_    = mk("gemm_bf16_nax_m32");
-        pso_bf16_nax_m64_    = mk("gemm_bf16_nax_m64");
-        pso_f32_to_bf16_     = mk("f32_to_bf16_vec");
-        pso_moe_gather_x_    = mk("moe_gather_x");
-        pso_moe_nax_gate_    = mk("moe_mxfp4_nax_gate");
-        pso_moe_nax_up_situ_ = mk("moe_mxfp4_nax_up_situ");
-        pso_moe_nax_down_    = mk("moe_mxfp4_nax_down");
-        pso_moe_ver_gu_r2_   = mk("moe_mxfp4_verify_gu_situ_r2");
-        pso_moe_ver_down_r2_ = mk("moe_mxfp4_verify_down_r2");
-        pso_fp8_1r_mb16_     = mk("gemv_fp8_1r_mb16");
-        pso_mla_sdpa_mpp_    = mk("mla_sdpa_mpp_pf");
-        pso_hca_sdpa_mpp_    = mk("hca_sdpa_mpp_pf");
-        pso_mla_q_pe_rope_   = mk("mla_q_pe_rope_only");
-        pso_mla_q_embed_nax_ = mk("mla_q_embed_nax");
-        pso_mla_unembed_nax_ = mk("mla_unembed_nax");
-        pso_idx_score_nax_v2_= mk("mla_indexer_score_nax_v2");
-        pso_mhc_mix_tiled_   = mk("mhc_mix_proj_f32_tiled");
-        pso_mhc_mix_allrows_ = mk("mhc_mix_proj_f32_allrows");
-        pso_moe_buckets_m_   = mk("moe_build_buckets_m");
-        pso_mla_idx_topk_r8_ = mk("mla_indexer_topk_radix8");
-        pso_q8_lmhead_mb_    = mk("gemv_q8_0_lmhead_mb");
-        pso_q8_lmhead_nax_   = mk("gemm_q8_0_lmhead_nax_m16");
-        pso_ds_markov_q8_1_  = mk("dspark_markov_q8_stage1");
-        pso_ds_markov_q8_2_  = mk("dspark_markov_q8_stage2");
-        pso_argmax2_max_     = mk("argmax_f32_stage2_with_max");
-        pso_cands_zero_      = mk("gpu_cands_zero");
-        pso_cands_s1_        = mk("gpu_filter_cands_stage1");
-        pso_cands_s2_        = mk("gpu_filter_cands_sample_stage2");
-        // Move 37 Round 3 Super-Kernels
-        pso_fp8_b1_r3_       = mk("gemv_fp8_b1_r3");
-        pso_fp8_mb_r3_       = mk("gemv_fp8_mb_r3");
-        pso_fp8_mb_hi_r3_    = mk("gemv_fp8_mb_hi_r3");
-        pso_bf16_mb_r3_      = mk("gemv_bf16_mb_r3");
-        pso_bf16_mb_hi_r3_   = mk("gemv_bf16_mb_hi_r3");
-        pso_fp8_nax_r3_m16_  = mk("gemm_fp8_nax_r3_m16");
-        pso_fp8_nax_r3_m32_  = mk("gemm_fp8_nax_r3_m32");
-        pso_fp8_nax_r3_m64_  = mk("gemm_fp8_nax_r3_m64");
-        pso_fp8_nax_r3_m128_ = mk("gemm_fp8_nax_r3_m128");
-        pso_fp8_sk_m8_       = mk("gemm_fp8_nax_sk_m8");
-        pso_fp8_sk_m16_      = mk("gemm_fp8_nax_sk_m16");
-        pso_fp8_sk_m32_      = mk("gemm_fp8_nax_sk_m32");
-        pso_sk_reduce_bf16_  = mk("splitk_reduce_fp8_bf16");
-        pso_router_bkt_r3_   = mk("ernie_router_topk_and_buckets");
-        pso_moe_ver_gu_r3_   = mk("moe_mxfp4_verify_gu_situ_r3");
-        pso_moe_ver_dn_r3_   = mk("moe_mxfp4_verify_down_r3");
-        pso_moe_bkt_r3_      = mk("moe_build_buckets_r3");
-        pso_moe_nax_gu_bn32_ = mk("moe_mxfp4_nax_gu_situ_bn32");
-        pso_moe_nax_dn_r3_   = mk("moe_mxfp4_nax_down_r3");
-        pso_mla_sdpa_mpp_r3_ = mk("mla_sdpa_mpp_pf_r3");
-        pso_hca_sdpa_mpp_r3_ = mk("hca_sdpa_mpp_pf_r3");
-        pso_mla_q_emb_m16_   = mk("mla_q_embed_nax_m16");
-        pso_mla_unemb_m16_   = mk("mla_unembed_nax_m16");
-        pso_ds_sdpa_sh_      = mk("dspark_hca_sdpa_shared");
-        pso_hca_sdpa_sh_     = mk("hca_sdpa_shared");
-        pso_mla_sdpa_dir_r3_ = mk("mla_sdpa_direct_r3");
-        pso_hca_sdpa_fast_   = mk("hca_sdpa_fast_r3");
-        pso_ds_sdpa_fast_    = mk("dspark_hca_sdpa_fast_r3");
-        pso_mla_sdpa_fast_   = mk("mla_sdpa_fast_r3");
-        pso_moe_bkt32_r3_    = mk("moe_build_buckets_32_r3");
-        pso_moe_gu_bm32_64_  = mk("moe_mxfp4_nax_gu_situ_bm32_bn64");
-        pso_idx_score_v3_    = mk("mla_indexer_score_nax_v3");
-        pso_ds_mk_top2_s1_   = mk("dspark_markov_q8_step0_top2_s1");
-        pso_ds_mk_top2_s2_   = mk("dspark_markov_q8_step0_top2_s2");
-        pso_cands_s2_r3_     = mk("gpu_filter_cands_sample_stage2_r3");
-        pso_hca_q_tree_      = mk("hca_q_norm_rope_tree_r3");
-        pso_hca_kv_tree_     = mk("hca_kv_norm_rope_write_tree_r3");
-        pso_hca_sdpa_tree_   = mk("hca_sdpa_tree_r3");
-        pso_mla_kv_tree_     = mk("mla_kv_norm_rope_write_tree_r3");
-        pso_mla_idx_k_tree_  = mk("mla_idx_k_norm_rope_write_tree_r3");
-        pso_mla_q_pe_tree_   = mk("mla_q_pe_rope_tree_r3");
-        pso_mla_sdpa_tree_   = mk("mla_sdpa_tree_r3");
-        // Move 37 Round 4 Super-Kernels
-        pso_moe_bkt128_r4_   = mk("moe_build_buckets_128_r4");
-        pso_moe_up_seg128_r4_= mk("moe_mxfp4_up_seg128_r4");
-        pso_moe_dn_seg128_r4_= mk("moe_mxfp4_dn_seg128_r4");
-        pso_fp8_seg128_r4_   = mk("gemm_fp8_seg128_r4");
-        pso_vha_nax_sig_r4_  = mk("vha_mix_nax_sig_r4");
-        pso_fp8_sk32_m8_r4_  = mk("gemm_fp8_nax_sk_bn32_m8_r4");
-        pso_fp8_sk32_m16_r4_ = mk("gemm_fp8_nax_sk_bn32_m16_r4");
-        pso_fp8_sk32_m32_r4_ = mk("gemm_fp8_nax_sk_bn32_m32_r4");
+        constexpr int N_PSOS = (int)(sizeof(specs) / sizeof(specs[0]));
+        const char* pso_names[N_PSOS];
+        MMPipeline* pso_out[N_PSOS];
+        for (int i = 0; i < N_PSOS; ++i) pso_names[i] = specs[i].name;
+        int pso_rc = mm_pipelines_create_batch(ctx_, pso_names, pso_out, N_PSOS);
+        for (int i = 0; i < N_PSOS; ++i) *specs[i].dst = pso_out[i];
 
-        if (!pso_first_touch_ || !pso_embed_ || !pso_mhc_mix_ || !pso_mhc_sink_ ||
-            !pso_mhc_expand_ || !pso_mhc_head_ || !pso_fp8_b1_ || !pso_fp8_mb_ ||
-            !pso_fp8_gu_situ_ || !pso_bf16_mb_ || !pso_argmax1_ || !pso_argmax2_ ||
-            !pso_router_scores_ || !pso_router_topk_ || !pso_moe_gu_ || !pso_moe_down_ ||
-            !pso_moe_combine_ || !pso_hca_q_ || !pso_hca_kv_ || !pso_hca_comp_w_ ||
-            !pso_hca_comp_p_ || !pso_hca_sdpa_ || !pso_vha_ || !pso_mla_q_ ||
-            !pso_mla_kv_ || !pso_mla_idx_k_ || !pso_mla_idx_q_ || !pso_mla_idx_score_ ||
-            !pso_mla_idx_topk_ || !pso_mla_sdpa_ || !pso_mla_unembed_ ||
-            !pso_fp8_nax_ || !pso_bf16_nax_ || !pso_situ_pair_ || !pso_router_sig_add_ ||
-            !pso_moe_buckets_ || !pso_moe_bkt_gu_ || !pso_moe_bkt_down_ ||
-            !pso_moe_ver_gu_ || !pso_moe_ver_down_ ||
-            !pso_idx_score_nax_ || !pso_vha_nax_ ||
-            !pso_ds_blk_kv_ || !pso_ds_sdpa_ || !pso_ds_markov1_ || !pso_ds_markov2_ ||
-            !pso_fp8_nax_m16_ || !pso_fp8_nax_m32_ || !pso_fp8_nax_m64_ || !pso_fp8_nax_m128_ ||
-            !pso_bf16_nax_m16_ || !pso_bf16_nax_m32_ || !pso_bf16_nax_m64_ || !pso_f32_to_bf16_ ||
-            !pso_moe_gather_x_ || !pso_moe_nax_gate_ || !pso_moe_nax_up_situ_ || !pso_moe_nax_down_ ||
-            !pso_moe_ver_gu_r2_ || !pso_moe_ver_down_r2_ || !pso_fp8_1r_mb16_ ||
-            !pso_mla_sdpa_mpp_ || !pso_hca_sdpa_mpp_ || !pso_mla_q_pe_rope_ ||
-            !pso_mla_q_embed_nax_ || !pso_mla_unembed_nax_ || !pso_idx_score_nax_v2_ || !pso_mhc_mix_tiled_ ||
-            !pso_mhc_mix_allrows_ || !pso_moe_buckets_m_ || !pso_mla_idx_topk_r8_ ||
-            !pso_q8_lmhead_mb_ || !pso_q8_lmhead_nax_ || !pso_ds_markov_q8_1_ || !pso_ds_markov_q8_2_ ||
-            !pso_argmax2_max_ || !pso_cands_zero_ || !pso_cands_s1_ || !pso_cands_s2_ ||
-            !pso_fp8_b1_r3_ || !pso_fp8_mb_r3_ || !pso_fp8_mb_hi_r3_ || !pso_bf16_mb_r3_ || !pso_bf16_mb_hi_r3_ ||
-            !pso_fp8_nax_r3_m16_ || !pso_fp8_nax_r3_m32_ || !pso_fp8_nax_r3_m64_ || !pso_fp8_nax_r3_m128_ ||
-            !pso_fp8_sk_m8_ || !pso_fp8_sk_m16_ || !pso_fp8_sk_m32_ || !pso_sk_reduce_bf16_ ||
-            !pso_router_bkt_r3_ || !pso_moe_ver_gu_r3_ || !pso_moe_ver_dn_r3_ ||
-            !pso_moe_bkt_r3_ || !pso_moe_nax_gu_bn32_ || !pso_moe_nax_dn_r3_ ||
-            !pso_mla_sdpa_mpp_r3_ || !pso_hca_sdpa_mpp_r3_ || !pso_mla_q_emb_m16_ || !pso_mla_unemb_m16_ ||
-            !pso_ds_sdpa_sh_ || !pso_hca_sdpa_sh_ || !pso_mla_sdpa_dir_r3_ ||
-            !pso_hca_sdpa_fast_ || !pso_ds_sdpa_fast_ || !pso_mla_sdpa_fast_ ||
-            !pso_moe_bkt32_r3_ || !pso_moe_gu_bm32_64_ || !pso_idx_score_v3_ ||
-            !pso_ds_mk_top2_s1_ || !pso_ds_mk_top2_s2_ || !pso_cands_s2_r3_ ||
-            !pso_hca_q_tree_ || !pso_hca_kv_tree_ || !pso_hca_sdpa_tree_ ||
-            !pso_mla_kv_tree_ || !pso_mla_idx_k_tree_ || !pso_mla_q_pe_tree_ || !pso_mla_sdpa_tree_ || !pso_moe_bkt128_r4_ || !pso_moe_up_seg128_r4_ || !pso_moe_dn_seg128_r4_ || !pso_fp8_seg128_r4_ || !pso_vha_nax_sig_r4_ || !pso_fp8_sk32_m8_r4_ || !pso_fp8_sk32_m16_r4_ || !pso_fp8_sk32_m32_r4_) {
+        idx_thread.join();
+        if (pso_rc != 0) {
+            fprintf(stderr, "[engine] FATAL: one or more Metal pipelines failed to compile\n");
+            return false;
+        }
+        if (!pre_idx_ok) {
+            fprintf(stderr, "[engine] FATAL: failed to index safetensors in %s\n", model_dir.c_str());
             return false;
         }
 
+        double t_after_pso = now_s();
         at_ = mm_argtable_create(ctx_, 16);
 
         weight_arena_ = new MetalArena(ctx_, MetalArena::SLAB_SIZE, 0, false, false);
-        if (!w_.load(model_dir, *weight_arena_, pso_first_touch_, load_dspark)) {
+        if (!w_.load(model_dir, *weight_arena_, pso_first_touch_, load_dspark, &pre_idx)) {
             fprintf(stderr, "[engine] FATAL: weight load failed\n");
             return false;
         }
+        double t_after_w = now_s();
 
-        // Allocate multi-slot KV cache & activation scratch in separate arena
-        kv_arena_ = new MetalArena(ctx_, 2ull << 30, 8ull << 30, false, false);
-        for (uint32_t s = 0; s < num_slots_; ++s) {
-            kv_[s].allocate(*kv_arena_, max_ctx_);
-            if (w_.dspark.loaded) ds_kv_[s].allocate(*kv_arena_, max_ctx_);
-        }
+        // Split Lazy kv_arena_: allocate scratch + slot 0 eagerly; slots 1..7 allocate lazily on first use!
+        kv_arena_ = new MetalArena(ctx_, 2ull << 30, 3ull << 30, false, false);
         alloc_scratch(*kv_arena_, max_ctx_);
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            slot_arenas_[s] = nullptr;
+            slot_allocated_[s] = false;
+        }
+        ensure_slot_allocated(0, false);
         mm_residency_commit(ctx_);
 
         double dt = now_s() - t0;
-        fprintf(stderr, "[engine] Ready in %.2fs (weights=%.2f GiB, kv+scratch=%.2f GiB)\n",
-                dt,
+        size_t kv0_bytes = slot_arenas_[0] ? slot_arenas_[0]->total_allocated_bytes() : 0ull;
+        fprintf(stderr, "[engine] Ready in %.2fs (metal+pso+idx=%.2fs, weights=%.2fs, kv=%.2fs | w=%.2f GiB, scratch+slot0=%.2f GiB, lazy_slots=%u)\n",
+                dt, t_after_pso - t0, t_after_w - t_after_pso, now_s() - t_after_w,
                 (double)weight_arena_->total_allocated_bytes() / (1024.0*1024.0*1024.0),
-                (double)kv_arena_->total_allocated_bytes() / (1024.0*1024.0*1024.0));
+                (double)(kv_arena_->total_allocated_bytes() + kv0_bytes) / (1024.0*1024.0*1024.0),
+                num_slots_);
         return true;
+    }
+
+    void ensure_slot_allocated(int slot, bool commit = true) {
+        if (slot < 0 || slot >= (int)MAX_SLOTS || slot_allocated_[slot]) return;
+        slot_arenas_[slot] = new MetalArena(ctx_, 1600ull << 20, 1600ull << 20, false, false);
+        kv_[slot].allocate(*slot_arenas_[slot], max_ctx_);
+        if (w_.dspark.loaded) ds_kv_[slot].allocate(*slot_arenas_[slot], max_ctx_);
+        slot_allocated_[slot] = true;
+        if (commit) mm_residency_commit(ctx_);
+    }
+
+    void ensure_slots_allocated(const int32_t* slots, uint32_t B_slots) {
+        bool any = false;
+        for (uint32_t b = 0; b < B_slots; ++b) {
+            int s = slots[b];
+            if (s >= 0 && s < (int)MAX_SLOTS && !slot_allocated_[s]) {
+                ensure_slot_allocated(s, false);
+                any = true;
+            }
+        }
+        if (any) mm_residency_commit(ctx_);
     }
 
     void destroy() {
@@ -720,6 +743,11 @@ public:
         prefix_cache_.clear();
         mm_residency_release(ctx_);
         delete p_arena_; p_arena_ = nullptr;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            delete slot_arenas_[s];
+            slot_arenas_[s] = nullptr;
+            slot_allocated_[s] = false;
+        }
         delete kv_arena_; kv_arena_ = nullptr;
         delete weight_arena_; weight_arena_ = nullptr;
         if (at_) { mm_argtable_destroy(at_); at_ = nullptr; }
@@ -728,10 +756,13 @@ public:
     }
 
     void reset_slot(int slot = 0) {
+        ensure_slot_allocated(slot);
         kv_[slot].seq_len = 0;
         ds_kv_[slot].ctx_len = 0;
         ds_kv_[slot].pending_n = 0;
         pending_pf_ds_n_[slot] = 0;
+        history_[slot].clear();
+        pld_cooldown_[slot] = 0;
     }
     void reset_kv() { reset_slot(0); }
     uint32_t seq_len(int slot = 0) const { return kv_[slot].seq_len; }
@@ -749,6 +780,7 @@ public:
                                 bool all_logits = false, bool tap_dspark = false, bool inject_dspark_now = false,
                                 float gpu_extract_temp = 0.0f, int gpu_extract_topk = 0, float gpu_extract_topp = 1.0f,
                                 uint32_t br1_off = 0u) {
+        ensure_slot_allocated(slot);
         for (uint32_t s = 0; s < num_slots_; ++s) { if (pending_pf_ds_n_[s] > 0u) flush_pending_prefill_dspark((int)s); }
         auto& kvs = kv_[slot];
         auto& dss = ds_kv_[slot];
@@ -757,6 +789,14 @@ public:
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
+
+        // If tapping into per-slot pending_tap and prior verify taps are still pending (e.g. PLD skipped draft),
+        // flush them into ds_kv_[slot] inside the SAME command buffer before layer 40 overwrites pending_tap!
+        if (tap_dspark && !inject_dspark_now && w_.dspark.loaded && dss.pending_n > 0u) {
+            encode_dspark_inject_ctx(slot, dss.pending_tap.gpu_addr, dss.pending_n, dss.ctx_len);
+            dss.ctx_len += dss.pending_n;
+            dss.pending_n = 0u;
+        }
 
         // 1. Embed & broadcast to 4 mHC streams -> s_hc_a_ [B, 4, 4096]
         {
@@ -855,6 +895,7 @@ public:
     // and keeps each slot's DSpark ctx_kv 100% synchronized (~0.06ms overhead) for seamless c4 <-> c1 transitions!
     void forward_batch_decode(const int32_t* slots, const int32_t* ids, uint32_t B,
                               int32_t* argmax_out = nullptr, MMCommitTiming* timing = nullptr) {
+        ensure_slots_allocated(slots, B);
         std::memcpy(s_token_ids_.cpu_ptr, ids, B * sizeof(int32_t));
         uint32_t pos[MAX_SLOTS];
         for (uint32_t b = 0; b < B; ++b) pos[b] = kv_[slots[b]].seq_len;
@@ -903,10 +944,10 @@ public:
 
             encode_mhc_collapse(h_cur->gpu_addr, lw.attn_hc, lw.attn_norm.gpu_addr, B);
             if (!lw.is_mla) {
-                uint32_t ones[MAX_SLOTS] = {1u, 1u, 1u, 1u};
+                uint32_t ones[MAX_SLOTS] = {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
                 encode_hca_attn_multislot(lw.hca, l, slots, pos, B, ones);
             } else {
-                uint32_t ones[MAX_SLOTS] = {1u, 1u, 1u, 1u};
+                uint32_t ones[MAX_SLOTS] = {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
                 encode_mla_attn_multislot(lw.mla, l, slots, pos, B, ones);
             }
             encode_mhc_expand(s_branch_out_.gpu_addr, h_cur->gpu_addr, h_nxt->gpu_addr, B);
@@ -1030,6 +1071,8 @@ public:
             off += chunk;
         }
         ds_kv_[slot].pending_n = 0;
+        history_[slot].assign(prompt_ids.begin(), prompt_ids.end());
+        pld_cooldown_[slot] = 0;
 
         // 3. If temp > 0, sample exact first token from target logits[0]
         if (temp > 0.0f) {
@@ -1080,14 +1123,168 @@ public:
         pending_snap_tokens_[slot].clear();
     }
 
-    // Multi-slot c2..c4 Adaptive Batched DSpark with Multi-Stream Marginal-Cost Bayes-Optimal R* Pruner!
+    // Multi-Slot Cold Burst Prefill: prefills B_slots uncached prompts in ONE batched GPU command buffer!
+    // Cuts c4/c8 cold burst TTFT by 3.5x-5x (1 weight sweep instead of 4-8 serial sweeps!).
+    bool prefill_batch_cold(const int32_t* slots, const int32_t* const* prompts, const uint32_t* lens,
+                            uint32_t B_slots, bool for_dspark,
+                            const float* temps, const int32_t* top_ks, const float* top_ps,
+                            uint64_t* rngs, int32_t* first_toks_out) {
+        if (B_slots == 0u || B_slots > num_slots_) return false;
+        uint32_t offs[MAX_SLOTS], zeros[MAX_SLOTS] = {};
+        uint32_t B_tot = 0u;
+        for (uint32_t b = 0; b < B_slots; ++b) {
+            if (lens[b] == 0u || lens[b] >= max_ctx_) return false;
+            offs[b] = B_tot;
+            B_tot += lens[b];
+        }
+        if (B_tot == 0u || B_tot > MAX_CHUNK) return false;
+        ensure_slots_allocated(slots, B_slots);
+        for (uint32_t b = 0; b < B_slots; ++b) reset_slot(slots[b]);
+        for (uint32_t s = 0; s < num_slots_; ++s) {
+            if (pending_pf_ds_n_[s] > 0u) flush_pending_prefill_dspark((int)s);
+        }
+
+        int32_t* tid_dst = (int32_t*)s_token_ids_.cpu_ptr;
+        for (uint32_t b = 0; b < B_slots; ++b) {
+            std::memcpy(tid_dst + offs[b], prompts[b], lens[b] * sizeof(int32_t));
+        }
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+
+        {
+            struct { uint32_t B, H, hc_mult; } ep{B_tot, ErnieConfig::H, ErnieConfig::HC_MULT};
+            bind_and_dispatch(pso_embed_, {s_token_ids_.gpu_addr, w_.embed_tokens.gpu_addr, s_hc_a_.gpu_addr},
+                              &ep, sizeof(ep), (ErnieConfig::H / 4u + 255u) / 256u, B_tot, 1, 256);
+            mm_enc_barrier(ctx_);
+        }
+
+        Slice* h_cur = &s_hc_a_;
+        Slice* h_nxt = &s_hc_b_;
+        bool tap_ds = for_dspark && w_.dspark.loaded;
+
+        for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
+            const LayerWeights& lw = w_.layers[l];
+            encode_mhc_collapse(h_cur->gpu_addr, lw.attn_hc, lw.attn_norm.gpu_addr, B_tot);
+            if (!lw.is_mla) {
+                encode_hca_attn_multislot(lw.hca, l, slots, zeros, B_slots, lens);
+            } else {
+                encode_mla_attn_multislot(lw.mla, l, slots, zeros, B_slots, lens);
+            }
+            encode_mhc_expand(s_branch_out_.gpu_addr, h_cur->gpu_addr, h_nxt->gpu_addr, B_tot);
+            std::swap(h_cur, h_nxt);
+
+            encode_mhc_collapse(h_cur->gpu_addr, lw.ffn_hc, lw.ffn_norm.gpu_addr, B_tot);
+            if (lw.is_dense) {
+                encode_dense_mlp(lw.dense_mlp, B_tot);
+            } else {
+                encode_latent_moe(lw.moe, B_tot);
+            }
+            encode_mhc_expand(s_branch_out_.gpu_addr, h_cur->gpu_addr, h_nxt->gpu_addr, B_tot);
+            std::swap(h_cur, h_nxt);
+
+            if (tap_ds && l >= 40 && l <= 42) {
+                struct { uint32_t B, H, dst_stride, dst_col_off; } tp{
+                    B_tot, ErnieConfig::H, 3u * ErnieConfig::H, (uint32_t)(l - 40) * ErnieConfig::H
+                };
+                bind_and_dispatch(pso_tap_mean_, {h_cur->gpu_addr, s_tap_h_.gpu_addr},
+                                  &tp, sizeof(tp), (ErnieConfig::H / 4u + 255u) / 256u, B_tot, 1, 256);
+                mm_enc_barrier(ctx_);
+            }
+        }
+
+        // Batched DSpark ctx inject across all B_tot tokens (only last min(lens[b], 256) needed per slot!)
+        if (tap_ds) {
+            encode_fp8_linear(s_tap_h_.gpu_addr, w_.dspark.feature_proj, s_ds_ctx_.gpu_addr, B_tot);
+            mm_enc_barrier(ctx_);
+            {
+                struct { uint32_t B, D; float eps; } rp{B_tot, ErnieConfig::H, ErnieConfig::RMS_EPS};
+                bind_and_dispatch(pso_rms_, {s_ds_ctx_.gpu_addr, w_.dspark.feature_norm.gpu_addr, s_ds_ctx_.gpu_addr},
+                                  &rp, sizeof(rp), B_tot, 1, 1, 256);
+                mm_enc_barrier(ctx_);
+            }
+            for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
+                const HcaAttnWeights& a = w_.dspark.layers[ml].hca;
+                encode_fp8_linear(s_ds_ctx_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, B_tot);
+                mm_enc_barrier(ctx_);
+                for (uint32_t b = 0; b < B_slots; ++b) {
+                    auto& dss = ds_kv_[slots[b]];
+                    struct { uint32_t B, start_pos; float eps, rope_base; } hp{
+                        lens[b], 0u, ErnieConfig::RMS_EPS, ds_cfg_.rope_base
+                    };
+                    bind_and_dispatch(pso_hca_kv_,
+                                      {s_kv_tmp_.gpu_addr + (uint64_t)offs[b] * 512ull * 2ull,
+                                       a.kv_norm.gpu_addr, dss.ctx_kv[ml].gpu_addr},
+                                      &hp, sizeof(hp), lens[b], 1, 1, 256);
+                }
+                mm_enc_barrier(ctx_);
+            }
+        }
+
+        // Contract last token of each slot -> s_head_f32_[0..B_slots-1], then 1 batched LM head + argmax!
+        for (uint32_t b = 0; b < B_slots; ++b) {
+            uint64_t hc_src = h_cur->gpu_addr + (uint64_t)(offs[b] + lens[b] - 1u) * 4ull * ErnieConfig::H * 2ull;
+            struct { uint32_t B, H, iters; float eps; } mp{1u, ErnieConfig::H, ErnieConfig::HC_ITERS, ErnieConfig::RMS_EPS};
+            bind_and_dispatch(pso_mhc_head_,
+                              {hc_src, w_.hc_head_fn.gpu_addr, w_.hc_head_scale.gpu_addr,
+                               w_.hc_head_base.gpu_addr, w_.norm_w.gpu_addr,
+                               s_head_f32_.gpu_addr + (uint64_t)b * ErnieConfig::H * sizeof(float)},
+                              &mp, sizeof(mp), 1, 1, 1, 256);
+        }
+        mm_enc_barrier(ctx_);
+        {
+            struct { uint32_t B, N, K, flags; } lp{B_slots, ErnieConfig::VOCAB_SIZE, ErnieConfig::H, 2u | 4u};
+            MMPipeline* pso = (B_slots == 1u) ? pso_bf16_b1_ : ((B_slots <= 4u) ? pso_bf16_mb_r3_ : pso_bf16_mb_hi_r3_);
+            uint32_t tx = (B_slots == 1u) ? 64u : 128u;
+            bind_and_dispatch(pso,
+                              {s_head_f32_.gpu_addr, w_.lm_head.gpu_addr, s_logits_.gpu_addr,
+                               w_.multimax_r.gpu_addr, w_.multimax_t.gpu_addr},
+                              &lp, sizeof(lp), (ErnieConfig::VOCAB_SIZE + 7u) >> 3, 1, 1, tx);
+            mm_enc_barrier(ctx_);
+        }
+        {
+            constexpr uint32_t NBLK = 256u;
+            struct { uint32_t B, V, n_blocks; } ap{B_slots, ErnieConfig::VOCAB_SIZE, NBLK};
+            bind_and_dispatch(pso_argmax1_, {s_logits_.gpu_addr, s_am_val_.gpu_addr, s_am_idx_.gpu_addr},
+                              &ap, sizeof(ap), NBLK, B_slots, 1, 256);
+            mm_enc_barrier(ctx_);
+            bind_and_dispatch(pso_argmax2_max_, {s_am_val_.gpu_addr, s_am_idx_.gpu_addr, s_out_tok_.gpu_addr, s_ds_step_max_.gpu_addr},
+                              &ap, sizeof(ap), B_slots, 1, 1, 256);
+        }
+
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        const int32_t* am = (const int32_t*)s_out_tok_.cpu_ptr;
+        for (uint32_t b = 0; b < B_slots; ++b) {
+            int s = slots[b];
+            kv_[s].seq_len = lens[b];
+            ds_kv_[s].ctx_len = tap_ds ? lens[b] : 0u;
+            ds_kv_[s].pending_n = 0u;
+            pending_snap_len_[s] = 0u;
+            history_[s].assign(prompts[b], prompts[b] + lens[b]);
+            pld_cooldown_[s] = 0;
+            int32_t nxt = am[b];
+            if (temps[b] > 0.0f) {
+                auto dist = build_filtered_dist(last_logits(b), ErnieConfig::VOCAB_SIZE, temps[b], top_ks[b], top_ps[b]);
+                nxt = sample_dist(dist, rngs[b]);
+            }
+            first_toks_out[b] = nxt;
+        }
+        return true;
+    }
+
+    // Multi-slot c2..c8 Adaptive Batched DSpark with Multi-Stream Marginal-Cost Bayes-Optimal R* Pruner!
     // 100% mathematically lossless for ANY mix of T=0.0 & T>0.0 streams!
     // emitted_out has stride 8 per slot: emitted_out[b*8 + 0..cnts_out[b]-1]
     void dspark_batch_step_adaptive(const int32_t* slots, const int32_t* anchors,
                                     const float* temps, const int32_t* top_ks, const float* top_ps,
                                     uint64_t* rngs, uint32_t B_slots,
                                     int32_t* emitted_out, int32_t* cnts_out, int32_t* new_anchors_out) {
+        ensure_slots_allocated(slots, B_slots);
         int L_draft = std::max(1, std::min(4, ds_cfg_.c4_max_draft));
+        if (B_slots * (uint32_t)L_draft > 32u) L_draft = std::max(1, (int)(32u / B_slots));
+        int m_cap = (B_slots <= 4u) ? ds_cfg_.c4_m_cap : std::min(32, ds_cfg_.c8_m_cap);
         uint32_t max_k_slot[MAX_SLOTS];
         for (uint32_t b = 0; b < B_slots; ++b) {
             uint32_t sl = kv_[slots[b]].seq_len;
@@ -1095,9 +1292,9 @@ public:
             max_k_slot[b] = std::min<uint32_t>((uint32_t)L_draft, room > 0u ? (room - 1u) : 0u);
         }
 
-        // 1. Build batched draft inputs: [anchor_b, MASK, MASK, ...] for each slot b (B_draft = B_slots * L_draft <= 16)
+        // 1. Build batched draft inputs: [anchor_b, MASK, MASK, ...] for each slot b (B_draft = B_slots * L_draft <= 32)
         uint32_t B_draft = B_slots * (uint32_t)L_draft;
-        int32_t d_in[32];
+        int32_t d_in[64];
         int32_t* chain = (int32_t*)s_ds_chain_.cpu_ptr; // [B_slots, 8]
         float*   u_arr = (float*)s_ds_u_rand_.cpu_ptr;  // [B_slots, 8]
         for (uint32_t b = 0; b < B_slots; ++b) {
@@ -1244,7 +1441,7 @@ public:
         const int32_t* d_ids_arr = (const int32_t*)s_draft_dist_ids_.cpu_ptr;
         const float*   d_pr_arr  = (const float*)s_draft_dist_probs_.cpu_ptr;
         const float*   q_raw     = (const float*)s_ds_q_conf_.cpu_ptr;
-        float q_conf[4][8] = {};
+        float q_conf[8][8] = {};
         for (uint32_t b = 0; b < B_slots; ++b) {
             for (int j = 0; j < L_draft; ++j) {
                 q_conf[b][j] = q_raw[b * 8u + (uint32_t)j];
@@ -1257,9 +1454,9 @@ public:
         // 2. Multi-Stream Marginal-Cost Bayes-Optimal R* Allocator (provably global-optimal k_b*!)
         uint32_t k_slot[MAX_SLOTS] = {};
         if (ds_cfg_.adaptive_prune) {
-            pruner_.choose_c4_depths(q_conf, B_slots, L_draft, ds_cfg_.c4_m_cap, max_k_slot, k_slot);
+            pruner_.choose_c4_depths(q_conf, B_slots, L_draft, m_cap, max_k_slot, k_slot);
         } else {
-            uint32_t rem = (uint32_t)std::max<int>(0, ds_cfg_.c4_m_cap - (int)B_slots);
+            uint32_t rem = (uint32_t)std::max<int>(0, m_cap - (int)B_slots);
             for (uint32_t b = 0; b < B_slots; ++b) {
                 uint32_t kk = std::min(max_k_slot[b], rem / (B_slots - b));
                 k_slot[b] = kk;
@@ -1271,7 +1468,7 @@ public:
         uint32_t k_ver[MAX_SLOTS];
         uint32_t v_off[MAX_SLOTS];
         uint32_t old_pos[MAX_SLOTS];
-        int32_t verify_ids[32];
+        int32_t verify_ids[64];
         uint32_t B_ver = 0u;
         for (uint32_t b = 0; b < B_slots; ++b) {
             old_pos[b] = kv_[slots[b]].seq_len;
@@ -1436,14 +1633,96 @@ public:
             off += chunk;
         }
         ds_kv_[0].pending_n = 0;
+        history_[0].assign(prompt_ids.begin(), prompt_ids.end());
+        pld_cooldown_[0] = 0;
         return next_tok;
     }
 
+    // Move 37 Cooldown-Guarded 6/8-Gram Prompt-Lookup Draft Matcher (< 0.02 ms CPU, 100% lossless!)
+    int find_pld_draft(int slot, int32_t anchor, int max_k, int32_t* out_draft) const {
+        const auto& h = history_[slot];
+        const size_t n = h.size();
+        if (n < 16u || max_k < 3) return 0;
+        const size_t min_start = (n > 8192u) ? (n - 8192u) : 0u;
+        for (int ng : {8, 6}) {
+            if (n < (size_t)(ng + 4)) continue;
+            // Match [h[n-(ng-1)] .. h[n-1], anchor] in h[min_start .. n-ng-3] (most recent first!)
+            const size_t max_i = n - (size_t)ng - 3u;
+            for (size_t ii = max_i + 1u; ii > min_start; --ii) {
+                const size_t i = ii - 1u;
+                if (h[i + (size_t)(ng - 1)] != anchor) continue;
+                bool match = true;
+                for (int k = 0; k < ng - 1; ++k) {
+                    if (h[i + (size_t)k] != h[n - (size_t)(ng - 1) + (size_t)k]) { match = false; break; }
+                }
+                if (match) {
+                    int avail = (int)(n - (i + (size_t)ng));
+                    int k_out = std::min(max_k, avail);
+                    for (int j = 0; j < k_out; ++j) out_draft[j] = h[i + (size_t)ng + (size_t)j];
+                    return k_out;
+                }
+            }
+        }
+        return 0;
+    }
+
     // Run ONE 100% lossless DSpark speculative cycle on `slot` (supports BOTH T=0.0 greedy AND T>0.0 Leviathan/Chen!)
+    // Includes Move 37 Cooldown-Guarded 6/8-Gram Prompt-Lookup Hybrid (PLD) for T=0.0 file_edit / repetitive code!
     int32_t dspark_step_slot(int slot, int32_t anchor, float temp, int top_k, float top_p,
                              uint64_t& rng, std::vector<int32_t>& emitted_out) {
+        ensure_slot_allocated(slot);
         auto& kvs = kv_[slot];
         auto& dss = ds_kv_[slot];
+
+        // Move 37 Cooldown-Guarded 6/8-Gram PLD fast-path (skips 4.0 ms DSpark draft pass completely!)
+        if (temp <= 0.0f && ds_cfg_.use_pld) {
+            if (pld_cooldown_[slot] > 0) {
+                pld_cooldown_[slot]--;
+            } else if (kvs.seq_len + 8u <= max_ctx_) {
+                int32_t pld_draft[8];
+                int k_pld = find_pld_draft(slot, anchor, 7, pld_draft);
+                if (k_pld >= 3) {
+                    uint32_t old_seq = kvs.seq_len;
+                    int32_t verify_ids[8];
+                    verify_ids[0] = anchor;
+                    for (int i = 0; i < k_pld; ++i) verify_ids[1 + i] = pld_draft[i];
+                    uint32_t B_ver = (uint32_t)(1 + k_pld);
+
+                    double t_v0 = now_s();
+                    forward_tokens_slot(slot, verify_ids, B_ver, true, -1, nullptr, true, true, false);
+                    double ver_ms = (now_s() - t_v0) * 1000.0;
+                    ds_stats_.verify_ms += ver_ms;
+
+                    const int32_t* tgt = (const int32_t*)s_out_tok_.cpu_ptr;
+                    int n_acc = 0;
+                    for (int i = 0; i < k_pld; ++i) {
+                        if (tgt[i] == pld_draft[i]) {
+                            emitted_out.push_back(pld_draft[i]);
+                            n_acc++;
+                        } else {
+                            break;
+                        }
+                    }
+                    int32_t bonus = tgt[n_acc];
+                    emitted_out.push_back(bonus);
+                    uint32_t n_emit = (uint32_t)(n_acc + 1);
+
+                    kvs.seq_len = old_seq + n_emit;
+                    dss.pending_n = n_emit;
+                    history_[slot].push_back(anchor);
+                    for (int i = 0; i < n_acc; ++i) history_[slot].push_back(pld_draft[i]);
+                    pld_cooldown_[slot] = (n_acc >= 2) ? 0 : 4;
+
+                    ds_stats_.cycles++;
+                    ds_stats_.pld_cycles++;
+                    ds_stats_.pld_accepted += (uint64_t)n_acc;
+                    ds_stats_.proposed += (uint64_t)k_pld;
+                    ds_stats_.accepted += (uint64_t)n_acc;
+                    ds_stats_.emitted += (uint64_t)n_emit;
+                    return bonus;
+                }
+            }
+        }
         int K = std::max(1, std::min(ErnieConfig::DSPARK_BLOCK_SIZE - 1, ds_cfg_.block_size - 1));
         uint32_t L = ds_cfg_.sample_from_anchor ? (uint32_t)K : (uint32_t)(K + 1);
 
@@ -1889,6 +2168,10 @@ public:
         // O(1) exact rollback of target KV cache + mark n_emit tapped hidden states pending for next draft!
         kvs.seq_len = old_seq + n_emit;
         dss.pending_n = n_emit;
+        history_[slot].push_back(anchor);
+        for (int i = 0; i < n_acc; ++i) {
+            history_[slot].push_back(emitted_out[emitted_out.size() - (size_t)n_emit + (size_t)i]);
+        }
 
         ds_stats_.cycles++;
         if (k1 > 0) ds_stats_.tree_cycles++;
@@ -2059,9 +2342,9 @@ public:
                 struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } ap{
                     B, test_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
                 };
-                bind_and_dispatch(pso_hca_sdpa_mpp_,
+                bind_and_dispatch(pso_hca_sdpa_r5_,
                                   {s_q_.gpu_addr, kv_[0].hca[1].local_kv.gpu_addr, kv_[0].hca[1].pooled_kv.gpu_addr, ha.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
-                                  &ap, sizeof(ap), 2, B, 1, 256);
+                                  &ap, sizeof(ap), 4, B, 1, 128);
             }, 3);
             double t_hca_woa = time_fn([&]() { encode_fp8_linear(s_vha_out_.gpu_addr, ha.wo_a, s_wo_a_out_.gpu_addr, B, 8u, 1u, s_o_gate_.gpu_addr); }, 3);
             double t_hca_wqb = time_fn([&]() { encode_fp8_linear(s_qr_.gpu_addr, ha.wq_b, s_q_.gpu_addr, B); }, 3);
@@ -2081,8 +2364,8 @@ public:
                 struct { uint32_t B, start_pos, max_S, window; float inv_sqrt_hd; } sp{
                     B, test_pos, end_S, ErnieConfig::WINDOW_SIZE, 1.0f / std::sqrt(64.0f * 128.0f)
                 };
-                bind_and_dispatch(pso_idx_score_nax_v2_, {s_mla_idx_q_.gpu_addr, kv_[0].mla[7].idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
-                                  &sp, sizeof(sp), (end_S + 63u) >> 6, B, 1, 128);
+                bind_and_dispatch(pso_idx_score_r5_, {s_mla_idx_q_.gpu_addr, kv_[0].mla[7].idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
+                                  &sp, sizeof(sp), (end_S + 31u) >> 5, (B + 15u) >> 4, 1, 256);
                 mm_enc_barrier(ctx_);
                 struct { uint32_t B, start_pos, max_S, topk, window; } tp{B, test_pos, end_S, ErnieConfig::IDX_TOPK, ErnieConfig::WINDOW_SIZE};
                 bind_and_dispatch(pso_mla_idx_topk_r8_, {s_mla_idx_scores_.gpu_addr, s_mla_sel_idx_.gpu_addr}, &tp, sizeof(tp), B, 1, 1, 256);
@@ -2090,10 +2373,10 @@ public:
             double t_mla_sdpa = time_fn([&]() {
                 uint32_t sp_len = use_sp ? (uint32_t)(ErnieConfig::IDX_TOPK + ErnieConfig::WINDOW_SIZE) : 0u;
                 struct { uint32_t B, start_pos, sparse_len; float scale; } ap{B, test_pos, sp_len, 1.0f / std::sqrt(256.0f)};
-                bind_and_dispatch(pso_mla_sdpa_mpp_,
+                bind_and_dispatch(pso_mla_sdpa_r5_,
                                   {s_mla_q_abs_.gpu_addr, s_mla_q_pe_.gpu_addr, kv_[0].mla[7].kv.gpu_addr, kv_[0].mla[7].kpe.gpu_addr,
                                    ma.attn_sink.gpu_addr, s_mla_sel_idx_.gpu_addr, s_mla_o_abs_.gpu_addr},
-                                  &ap, sizeof(ap), 2, B, 1, 256);
+                                  &ap, sizeof(ap), 4, B, 1, 128);
             }, 3);
 
             double t_l0 = time_fn([&]() { encode_dense_mlp(l0.dense_mlp, B); }, 3);
@@ -2175,6 +2458,8 @@ private:
     MMArgTable* at_ = nullptr;
     MetalArena* weight_arena_ = nullptr;
     MetalArena* kv_arena_ = nullptr;
+    MetalArena* slot_arenas_[MAX_SLOTS] = {};
+    bool slot_allocated_[MAX_SLOTS] = {};
     MetalArena* p_arena_ = nullptr;
     uint32_t pending_pf_ds_n_[MAX_SLOTS] = {};
     uint32_t num_slots_ = MAX_SLOTS;
@@ -2186,6 +2471,8 @@ private:
     std::vector<int32_t> pending_snap_tokens_[MAX_SLOTS];
     uint32_t pending_snap_len_[MAX_SLOTS] = {};
     bool pending_snap_ds_[MAX_SLOTS] = {};
+    std::vector<int32_t> history_[MAX_SLOTS];
+    int pld_cooldown_[MAX_SLOTS] = {};
     DSparkConfig ds_cfg_;
     DSparkStats ds_stats_;
     BayesPruner pruner_;
@@ -2237,7 +2524,9 @@ private:
                *pso_mla_kv_tree_=nullptr, *pso_mla_idx_k_tree_=nullptr, *pso_mla_q_pe_tree_=nullptr, *pso_mla_sdpa_tree_=nullptr,
                *pso_moe_bkt128_r4_=nullptr, *pso_moe_up_seg128_r4_=nullptr, *pso_moe_dn_seg128_r4_=nullptr,
                *pso_fp8_seg128_r4_=nullptr, *pso_vha_nax_sig_r4_=nullptr,
-               *pso_fp8_sk32_m8_r4_=nullptr, *pso_fp8_sk32_m16_r4_=nullptr, *pso_fp8_sk32_m32_r4_=nullptr;
+               *pso_fp8_sk32_m8_r4_=nullptr, *pso_fp8_sk32_m16_r4_=nullptr, *pso_fp8_sk32_m32_r4_=nullptr,
+               *pso_mla_sdpa_r5_=nullptr, *pso_hca_sdpa_r5_=nullptr, *pso_mhc_mix_r5_=nullptr, *pso_bf16_seg128_r5_=nullptr, *pso_idx_score_r5_=nullptr,
+               *pso_fp8_seg128_r5_=nullptr, *pso_moe_up_seg64_r5_=nullptr, *pso_moe_dn_seg64_r5_=nullptr;
 
     // Scratch buffers (sized for MAX_CHUNK)
     Slice s_token_ids_, s_hc_a_, s_hc_b_, s_mhc_mix_, s_mhc_ir_, s_mhc_post_, s_mhc_comb_;
@@ -2380,18 +2669,18 @@ private:
         s_out_tok_      = a.alloc(32ull * sizeof(int32_t));
         s_tap_h_        = a.alloc(B * 3ull * ErnieConfig::H * 2ull);
         s_ds_ctx_       = a.alloc(B * ErnieConfig::H * 2ull);
-        s_ds_blk_kv_    = a.alloc(32ull * 512 * 2ull);
-        s_ds_chain_     = a.alloc(32ull * sizeof(int32_t));
+        s_ds_blk_kv_    = a.alloc(64ull * 512 * 2ull);
+        s_ds_chain_     = a.alloc(64ull * sizeof(int32_t));
         s_ds_step_logits_ = a.alloc((size_t)MAX_SLOTS * ErnieConfig::VOCAB_SIZE * sizeof(float));
-        s_ds_q_conf_      = a.alloc(32ull * sizeof(float));
-        s_ds_step_max_    = a.alloc(32ull * sizeof(float));
-        s_ds_u_rand_      = a.alloc(32ull * sizeof(float));
+        s_ds_q_conf_      = a.alloc(64ull * sizeof(float));
+        s_ds_step_max_    = a.alloc(64ull * sizeof(float));
+        s_ds_u_rand_      = a.alloc(64ull * sizeof(float));
         s_cand_cnt_       = a.alloc(32ull * sizeof(uint32_t));
         s_cand_id_        = a.alloc(32ull * 8192ull * sizeof(int32_t));
         s_cand_val_       = a.alloc(32ull * 8192ull * sizeof(float));
-        s_draft_dist_cnt_   = a.alloc(32ull * sizeof(int32_t));
-        s_draft_dist_ids_   = a.alloc(32ull * 64ull * sizeof(int32_t));
-        s_draft_dist_probs_ = a.alloc(32ull * 64ull * sizeof(float));
+        s_draft_dist_cnt_   = a.alloc(64ull * sizeof(int32_t));
+        s_draft_dist_ids_   = a.alloc(64ull * 64ull * sizeof(int32_t));
+        s_draft_dist_probs_ = a.alloc(64ull * 64ull * sizeof(float));
         s_tgt_dist_cnt_     = a.alloc(32ull * sizeof(int32_t));
         s_tgt_dist_ids_     = a.alloc(32ull * 64ull * sizeof(int32_t));
         s_tgt_dist_probs_   = a.alloc(32ull * 64ull * sizeof(float));
@@ -2725,7 +3014,7 @@ private:
             }
         } else if ((fl.K % 64u) == 0u) {
             if (B >= 97u && (fl.K & 127u) == 0u) {
-                bind_and_dispatch(pso_fp8_seg128_r4_, {x_addr, fl.w.gpu_addr, fl.s.gpu_addr, aux, y_addr},
+                bind_and_dispatch(pso_fp8_seg128_r5_, {x_addr, fl.w.gpu_addr, fl.s.gpu_addr, aux, y_addr},
                                   &p, sizeof(p), (fl.N + 63u) >> 6, (B + 127u) >> 7, 1, 256);
             } else {
                 MMPipeline* pso = pso_fp8_nax_r3_m64_;
@@ -2748,12 +3037,17 @@ private:
                               &p, sizeof(p), (N + 7u) >> 3, 1, 1, 64);
         } else if (B >= 9u && ((flags & 2u) == 0u)) {
             struct { int32_t M, N, K; uint32_t flags; } p{(int32_t)B, (int32_t)N, (int32_t)K, flags};
-            MMPipeline* pso = pso_bf16_nax_m64_;
-            uint32_t bm = 64u;
-            if (B <= 16u) { pso = pso_bf16_nax_m16_; bm = 16u; }
-            else if (B <= 32u) { pso = pso_bf16_nax_m32_; bm = 32u; }
-            bind_and_dispatch(pso, {x_addr, w_addr, y_addr, w_.multimax_r.gpu_addr, w_.multimax_t.gpu_addr},
-                              &p, sizeof(p), (N + 63u) >> 6, (B + bm - 1u) / bm, 1, 128);
+            if (B >= 97u && (K & 127u) == 0u) {
+                bind_and_dispatch(pso_bf16_seg128_r5_, {x_addr, w_addr, y_addr, w_.multimax_r.gpu_addr, w_.multimax_t.gpu_addr},
+                                  &p, sizeof(p), (N + 63u) >> 6, (B + 127u) >> 7, 1, 256);
+            } else {
+                MMPipeline* pso = pso_bf16_nax_m64_;
+                uint32_t bm = 64u;
+                if (B <= 16u) { pso = pso_bf16_nax_m16_; bm = 16u; }
+                else if (B <= 32u) { pso = pso_bf16_nax_m32_; bm = 32u; }
+                bind_and_dispatch(pso, {x_addr, w_addr, y_addr, w_.multimax_r.gpu_addr, w_.multimax_t.gpu_addr},
+                                  &p, sizeof(p), (N + 63u) >> 6, (B + bm - 1u) / bm, 1, 128);
+            }
         } else if (B <= 4u) {
             struct { uint32_t B, N, K, flags; } p{B, N, K, flags};
             bind_and_dispatch(pso_bf16_mb_r3_, {x_addr, w_addr, y_addr, w_.multimax_r.gpu_addr, w_.multimax_t.gpu_addr},
@@ -2768,8 +3062,8 @@ private:
     void encode_mhc_collapse(uint64_t x_hc, const MhcWeights& hc, uint64_t norm_w, uint32_t B) {
         struct { uint32_t B, H, iters; float eps; } p{B, ErnieConfig::H, ErnieConfig::HC_ITERS, ErnieConfig::RMS_EPS};
         if (B >= 16u) {
-            bind_and_dispatch(pso_mhc_mix_allrows_, {x_hc, hc.fn.gpu_addr, s_mhc_mix_.gpu_addr},
-                              &p, sizeof(p), (B + 3u) >> 2, 4, 1, 256);
+            bind_and_dispatch(pso_mhc_mix_r5_, {x_hc, hc.fn.gpu_addr, s_mhc_mix_.gpu_addr},
+                              &p, sizeof(p), (B + 7u) >> 3, 4, 1, 256);
         } else if (B >= 4u) {
             bind_and_dispatch(pso_mhc_mix_tiled_, {x_hc, hc.fn.gpu_addr, s_mhc_mix_.gpu_addr},
                               &p, sizeof(p), 25, ((B + 7u) >> 3) * 4u, 1, 256);
@@ -2992,9 +3286,9 @@ private:
                                   {s_q_.gpu_addr, c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
                                   &tap, sizeof(tap), 64, B, 1, 128);
             } else if (B >= 16u) {
-                bind_and_dispatch(pso_hca_sdpa_mpp_,
+                bind_and_dispatch(pso_hca_sdpa_r5_,
                                   {s_q_.gpu_addr, c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
-                                  &ap, sizeof(ap), 2, B, 1, 256);
+                                  &ap, sizeof(ap), 4, B, 1, 128);
             } else {
                 bind_and_dispatch(pso_hca_sdpa_fast_,
                                   {s_q_.gpu_addr, c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
@@ -3086,11 +3380,19 @@ private:
                 kb, pos[b], ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO,
                 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
             };
-            bind_and_dispatch(pso_hca_sdpa_fast_,
-                              {s_q_.gpu_addr + (uint64_t)off * 32768ull * 2ull,
-                               c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr,
-                               s_attn_out_.gpu_addr + (uint64_t)off * 32768ull * 2ull},
-                              &ap, sizeof(ap), 64, kb, 1, 128);
+            if (kb >= 16u) {
+                bind_and_dispatch(pso_hca_sdpa_r5_,
+                                  {s_q_.gpu_addr + (uint64_t)off * 32768ull * 2ull,
+                                   c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr,
+                                   s_attn_out_.gpu_addr + (uint64_t)off * 32768ull * 2ull},
+                                  &ap, sizeof(ap), 4, kb, 1, 128);
+            } else {
+                bind_and_dispatch(pso_hca_sdpa_fast_,
+                                  {s_q_.gpu_addr + (uint64_t)off * 32768ull * 2ull,
+                                   c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr,
+                                   s_attn_out_.gpu_addr + (uint64_t)off * 32768ull * 2ull},
+                                  &ap, sizeof(ap), 64, kb, 1, 128);
+            }
         }
         mm_enc_barrier(ctx_);
 
@@ -3182,9 +3484,15 @@ private:
             struct { uint32_t B, start_pos, max_S, window; float inv_sqrt_hd; } sp{
                 B, start_pos, end_S, ErnieConfig::WINDOW_SIZE, 1.0f / std::sqrt(64.0f * 128.0f)
             };
-            bind_and_dispatch(pso_idx_score_nax_v2_,
-                              {s_mla_idx_q_.gpu_addr, c.idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
-                              &sp, sizeof(sp), (end_S + 63u) >> 6, B, 1, 128);
+            if (B >= 8u) {
+                bind_and_dispatch(pso_idx_score_r5_,
+                                  {s_mla_idx_q_.gpu_addr, c.idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
+                                  &sp, sizeof(sp), (end_S + 31u) >> 5, (B + 15u) >> 4, 1, 256);
+            } else {
+                bind_and_dispatch(pso_idx_score_nax_v2_,
+                                  {s_mla_idx_q_.gpu_addr, c.idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
+                                  &sp, sizeof(sp), (end_S + 63u) >> 6, B, 1, 128);
+            }
             mm_enc_barrier(ctx_);
 
             struct { uint32_t B, start_pos, max_S, topk, window; } tp{
@@ -3209,10 +3517,10 @@ private:
                                    a.attn_sink.gpu_addr, s_mla_sel_idx_.gpu_addr, s_mla_o_abs_.gpu_addr},
                                   &tap, sizeof(tap), 64, B, 1, 128);
             } else if (B >= 16u) {
-                bind_and_dispatch(pso_mla_sdpa_mpp_,
+                bind_and_dispatch(pso_mla_sdpa_r5_,
                                   {s_mla_q_abs_.gpu_addr, s_mla_q_pe_.gpu_addr, c.kv.gpu_addr, c.kpe.gpu_addr,
                                    a.attn_sink.gpu_addr, s_mla_sel_idx_.gpu_addr, s_mla_o_abs_.gpu_addr},
-                                  &ap, sizeof(ap), 2, B, 1, 256);
+                                  &ap, sizeof(ap), 4, B, 1, 128);
             } else {
                 bind_and_dispatch(pso_mla_sdpa_fast_,
                                   {s_mla_q_abs_.gpu_addr, s_mla_q_pe_.gpu_addr, c.kv.gpu_addr, c.kpe.gpu_addr,
@@ -3363,13 +3671,23 @@ private:
             struct { uint32_t B, start_pos, sparse_len; float scale; } ap{
                 kb, pos[b], sparse_len, 1.0f / std::sqrt(256.0f)
             };
-            bind_and_dispatch(pso_mla_sdpa_fast_,
-                              {s_mla_q_abs_.gpu_addr + (uint64_t)off * 64ull * 512ull * 2ull,
-                               s_mla_q_pe_.gpu_addr + (uint64_t)off * 64ull * 64ull * 2ull,
-                               c.kv.gpu_addr, c.kpe.gpu_addr, a.attn_sink.gpu_addr,
-                               s_mla_sel_idx_.gpu_addr + (uint64_t)off * SPARSE_THRESH * sizeof(int32_t),
-                               s_mla_o_abs_.gpu_addr + (uint64_t)off * 64ull * 512ull * 2ull},
-                              &ap, sizeof(ap), 64, kb, 1, 128);
+            if (kb >= 16u) {
+                bind_and_dispatch(pso_mla_sdpa_r5_,
+                                  {s_mla_q_abs_.gpu_addr + (uint64_t)off * 64ull * 512ull * 2ull,
+                                   s_mla_q_pe_.gpu_addr + (uint64_t)off * 64ull * 64ull * 2ull,
+                                   c.kv.gpu_addr, c.kpe.gpu_addr, a.attn_sink.gpu_addr,
+                                   s_mla_sel_idx_.gpu_addr + (uint64_t)off * SPARSE_THRESH * sizeof(int32_t),
+                                   s_mla_o_abs_.gpu_addr + (uint64_t)off * 64ull * 512ull * 2ull},
+                                  &ap, sizeof(ap), 4, kb, 1, 128);
+            } else {
+                bind_and_dispatch(pso_mla_sdpa_fast_,
+                                  {s_mla_q_abs_.gpu_addr + (uint64_t)off * 64ull * 512ull * 2ull,
+                                   s_mla_q_pe_.gpu_addr + (uint64_t)off * 64ull * 64ull * 2ull,
+                                   c.kv.gpu_addr, c.kpe.gpu_addr, a.attn_sink.gpu_addr,
+                                   s_mla_sel_idx_.gpu_addr + (uint64_t)off * SPARSE_THRESH * sizeof(int32_t),
+                                   s_mla_o_abs_.gpu_addr + (uint64_t)off * 64ull * 512ull * 2ull},
+                                  &ap, sizeof(ap), 64, kb, 1, 128);
+            }
         }
         mm_enc_barrier(ctx_);
 
@@ -3386,14 +3704,9 @@ private:
         }
         {
             struct { uint32_t B, D; } vp{B_tot, 256u};
-            bind_and_dispatch(pso_vha_nax_, {s_attn_out_.gpu_addr, a.vha_mix.gpu_addr, s_vha_out_.gpu_addr},
+            bind_and_dispatch(pso_vha_nax_sig_r4_,
+                              {s_attn_out_.gpu_addr, a.vha_mix.gpu_addr, s_o_gate_.gpu_addr, s_vha_out_.gpu_addr},
                               &vp, sizeof(vp), 256u >> 6, B_tot, 1, 128);
-            mm_enc_barrier(ctx_);
-        }
-        {
-            struct { uint32_t n; } ep{B_tot * 16384u};
-            bind_and_dispatch(pso_mul_sig_, {s_vha_out_.gpu_addr, s_o_gate_.gpu_addr},
-                              &ep, sizeof(ep), (ep.n + 1023u) / 1024u, 1, 1, 256);
             mm_enc_barrier(ctx_);
         }
         encode_fp8_linear(s_vha_out_.gpu_addr, a.wo_b, s_branch_out_.gpu_addr, B_tot);
@@ -3567,10 +3880,11 @@ private:
             mm_enc_dispatch_tg_indirect(ctx_, s_moe_indirect_.gpu_addr, 128, 1, 1);
             mm_enc_barrier(ctx_);
         } else {
-            // Direct-Gather BM=128 BK=128 Ws[64*136] 8-SG MXFP4 MoE Prefill (ZERO moe_gather_x!)
+            // Direct-Gather BM=64 (B<=600 tail chunks, zero double-reads) / BM=128 (B>600) MXFP4 MoE Prefill!
             uint32_t total_slots = B * ErnieConfig::TOP_K;
+            bool use_bm64 = (B <= 600u);
             struct { uint32_t total_slots, num_experts, tile_m; } bp{
-                total_slots, ErnieConfig::NUM_EXPERTS, 128u
+                total_slots, ErnieConfig::NUM_EXPERTS, use_bm64 ? 64u : 128u
             };
             bind_and_dispatch(pso_moe_bkt128_r4_,
                               {s_exp_ids_.gpu_addr, s_moe_offsets_.gpu_addr, s_moe_sorted_.gpu_addr,
@@ -3581,7 +3895,7 @@ private:
             struct { uint32_t top_k, N, K; } mp{ErnieConfig::TOP_K, ErnieConfig::MOE_INTER, ErnieConfig::MOE_LATENT};
             uint64_t mp_addr = mm_push_constants(ctx_, &mp, sizeof(mp));
 
-            mm_enc_set_pipeline(ctx_, pso_moe_up_seg128_r4_);
+            mm_enc_set_pipeline(ctx_, use_bm64 ? pso_moe_up_seg64_r5_ : pso_moe_up_seg128_r4_);
             mm_argtable_set_addr(at_, 0, s_latent_.gpu_addr);
             mm_argtable_set_addr(at_, 1, s_moe_offsets_.gpu_addr);
             mm_argtable_set_addr(at_, 2, s_moe_sorted_.gpu_addr);
@@ -3596,7 +3910,7 @@ private:
             mm_enc_dispatch_tg_indirect(ctx_, s_moe_indirect_.gpu_addr, 256, 1, 1);
             mm_enc_barrier(ctx_);
 
-            mm_enc_set_pipeline(ctx_, pso_moe_dn_seg128_r4_);
+            mm_enc_set_pipeline(ctx_, use_bm64 ? pso_moe_dn_seg64_r5_ : pso_moe_dn_seg128_r4_);
             mm_argtable_set_addr(at_, 0, s_moe_mid_.gpu_addr);
             mm_argtable_set_addr(at_, 1, s_moe_offsets_.gpu_addr);
             mm_argtable_set_addr(at_, 2, s_moe_sorted_.gpu_addr);

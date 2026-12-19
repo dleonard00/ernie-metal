@@ -36,6 +36,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 
+MAX_SLOTS = 8
 TOK_EOS_MASK = 2
 TOK_IM_END = 8
 TOK_TOOL_CALL_OPEN = 17
@@ -84,6 +85,15 @@ class ErnieMetalLib:
             ctypes.POINTER(ctypes.c_int32),
         ]
         self.lib.ernie_slot_prefill.restype = ctypes.c_int32
+
+        self.lib.ernie_prefill_batch_cold.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        self.lib.ernie_prefill_batch_cold.restype = ctypes.c_int32
 
         self.lib.ernie_slot_save_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         self.lib.ernie_slot_save_prefix.restype = None
@@ -206,12 +216,71 @@ class Scheduler:
         req.loop.call_soon_threadsafe(req.out_q.put_nowait, ("done", req.finish_reason, usage))
 
     def _admit_pending(self, active_map: Dict[int, ActiveReq]):
-        while len(active_map) < 4:
+        # Drain newly arrived pending requests up to MAX_SLOTS; use TokGuard micro-coalescing
+        # when idle so simultaneous c4/c8 cold bursts hit prefill_batch_cold in ONE GPU pass!
+        batch: List[ActiveReq] = []
+        free_cap = MAX_SLOTS - len(active_map)
+        if free_cap <= 0:
+            return
+        while len(batch) < free_cap:
             try:
-                req = self.pending.get_nowait()
+                batch.append(self.pending.get_nowait())
             except queue.Empty:
                 break
-            free_slot = next(s for s in range(4) if s not in active_map)
+        if not batch:
+            return
+
+        # Micro-burst coalescing (<= 0.8 ms idle probe, <= 2.0 ms total burst drain) ONLY when idle & short prompt!
+        if not active_map and len(batch) < free_cap and len(batch[0].prompt_ids) < 256:
+            deadline = time.perf_counter() + 0.0008
+            while len(batch) < free_cap:
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    break
+                try:
+                    nxt = self.pending.get(timeout=rem)
+                    batch.append(nxt)
+                    # Burst detected! Extend drain slightly (1.2 ms) to catch remaining c4/c8 arrivals.
+                    deadline = min(deadline + 0.0012, time.perf_counter() + 0.0012)
+                except queue.Empty:
+                    break
+
+        # Fast path: Multi-Slot Cold Burst Prefill when >= 2 short uncached prompts (< 256 tok, sum <= 4096) arrive together!
+        if len(batch) >= 2 and all(len(r.prompt_ids) < 256 for r in batch) and sum(len(r.prompt_ids) for r in batch) <= 4096:
+            nb = len(batch)
+            free_slots = [s for s in range(MAX_SLOTS) if s not in active_map][:nb]
+            slots_c = (ctypes.c_int32 * nb)(*free_slots)
+            flat_ids: List[int] = []
+            lens_list: List[int] = []
+            for s, req in zip(free_slots, batch):
+                req.slot = s
+                active_map[s] = req
+                flat_ids.extend(req.prompt_ids)
+                lens_list.append(len(req.prompt_ids))
+            flat_c = (ctypes.c_int32 * len(flat_ids))(*flat_ids)
+            lens_c = (ctypes.c_uint32 * nb)(*lens_list)
+            temps_c = (ctypes.c_float * nb)(*[r.temperature for r in batch])
+            topks_c = (ctypes.c_int32 * nb)(*[r.top_k for r in batch])
+            topps_c = (ctypes.c_float * nb)(*[r.top_p for r in batch])
+            seeds_c = (ctypes.c_uint64 * nb)(*[r.seed for r in batch])
+            firsts_c = (ctypes.c_int32 * nb)()
+            rc = self.engine.lib.ernie_prefill_batch_cold(
+                self.engine.handle, slots_c, flat_c, lens_c, nb,
+                temps_c, topks_c, topps_c, seeds_c, firsts_c,
+            )
+            if rc == 0:
+                for i, req in enumerate(batch):
+                    req.cached_tokens = 0
+                    if self._emit_token(req, int(firsts_c[i])):
+                        self._finish_req(req, active_map)
+                return
+            # Fallback to per-slot prefill if batch call rejected
+            for req in batch:
+                active_map.pop(req.slot, None)
+                req.slot = -1
+
+        for req in batch:
+            free_slot = next(s for s in range(MAX_SLOTS) if s not in active_map)
             req.slot = free_slot
             active_map[free_slot] = req
 
@@ -240,9 +309,9 @@ class Scheduler:
         active_map: Dict[int, ActiveReq] = {}
         emitted_c1 = (ctypes.c_int32 * 8)()
         emitted_cnt = ctypes.c_int32(0)
-        slot_arr = (ctypes.c_int32 * 4)()
-        emitted_batch = (ctypes.c_int32 * 32)()
-        cnts_batch = (ctypes.c_int32 * 4)()
+        slot_arr = (ctypes.c_int32 * MAX_SLOTS)()
+        emitted_batch = (ctypes.c_int32 * (MAX_SLOTS * 8))()
+        cnts_batch = (ctypes.c_int32 * MAX_SLOTS)()
 
         while not self.stop_event.is_set():
             if not active_map:
@@ -524,6 +593,108 @@ def build_app(scheduler: Scheduler, tokenizer: Any, model_name: str, api_key: st
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
+    @app.post("/v1/completions")
+    async def text_completions(request: Request):
+        _check_auth(request)
+        body = await request.json()
+        raw_prompt = body.get("prompt", "")
+        enc_fn = getattr(tokenizer, "encode_text", None) or tokenizer.encode
+        if isinstance(raw_prompt, list):
+            if raw_prompt and isinstance(raw_prompt[0], int):
+                prompt_ids = [int(x) for x in raw_prompt]
+            else:
+                prompt_text = str(raw_prompt[0]) if raw_prompt else ""
+                prompt_ids = list(enc_fn(prompt_text))
+        else:
+            prompt_ids = list(enc_fn(str(raw_prompt)))
+        if not prompt_ids:
+            prompt_ids = [TOK_EOS_MASK]
+
+        max_tokens = int(body.get("max_tokens") or 256)
+        temperature = float(body.get("temperature", 0.6))
+        top_p = float(body.get("top_p", 0.95))
+        top_k = int(body.get("top_k", 20 if temperature > 0 else 1))
+        seed = int(body.get("seed") or int(time.time_ns() & 0xFFFFFFFF))
+        stream = bool(body.get("stream", False))
+
+        req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
+        created = int(time.time())
+        loop = asyncio.get_running_loop()
+        out_q: asyncio.Queue = asyncio.Queue()
+        req = ActiveReq(
+            req_id=req_id,
+            prompt_ids=prompt_ids,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            seed=seed,
+            starts_in_think=False,
+            loop=loop,
+            out_q=out_q,
+        )
+        scheduler.submit(req)
+
+        if not stream:
+            detok = StreamDetokenizer(tokenizer, False)
+            parts: List[str] = []
+            finish_reason = "length"
+            usage: Dict[str, Any] = {}
+            while True:
+                item = await out_q.get()
+                if item[0] == "tok":
+                    rd, cd = detok.push(item[1])
+                    if rd:
+                        parts.append(rd)
+                    if cd:
+                        parts.append(cd)
+                elif item[0] == "done":
+                    finish_reason = item[1]
+                    usage = item[2]
+                    break
+            return JSONResponse({
+                "id": req_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [{"index": 0, "text": "".join(parts), "logprobs": None, "finish_reason": finish_reason}],
+                "usage": usage,
+            })
+
+        async def cmpl_stream():
+            detok = StreamDetokenizer(tokenizer, False)
+            while True:
+                item = await out_q.get()
+                if item[0] == "tok":
+                    rd, cd = detok.push(item[1])
+                    txt = rd + cd
+                    if not txt:
+                        continue
+                    chunk = {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": txt, "logprobs": None, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                elif item[0] == "done":
+                    finish_reason = item[1]
+                    usage = item[2]
+                    end_chunk = {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish_reason}],
+                        "usage": usage,
+                    }
+                    yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    break
+
+        return StreamingResponse(cmpl_stream(), media_type="text/event-stream")
+
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request):
         _check_auth(request)
@@ -657,10 +828,20 @@ def main():
     args = parser.parse_args()
 
     t0 = time.perf_counter()
-    print(f"[ernie-metal] Loading tokenizer from {args.model_dir}...", flush=True)
-    tokenizer = load_ernie_tokenizer(args.model_dir)
-    print(f"[ernie-metal] Initializing Metal 4.1 engine (max_ctx={args.max_ctx}, dspark={not args.no_dspark})...", flush=True)
+    print(f"[ernie-metal] Initializing Metal 4.1 engine + tokenizer in parallel (max_ctx={args.max_ctx}, dspark={not args.no_dspark})...", flush=True)
+    tok_box: List[Any] = [None, None]
+    def _load_tok():
+        try:
+            tok_box[0] = load_ernie_tokenizer(args.model_dir)
+        except Exception as exc:
+            tok_box[1] = exc
+    tok_th = threading.Thread(target=_load_tok, daemon=True)
+    tok_th.start()
     engine = ErnieMetalLib(args.dylib, args.model_dir, args.metallib, args.max_ctx, not args.no_dspark)
+    tok_th.join()
+    if tok_box[1] is not None:
+        raise tok_box[1]
+    tokenizer = tok_box[0]
     scheduler = Scheduler(engine, args.model_name)
     dt = time.perf_counter() - t0
     print(f"[ernie-metal] Server ready on http://{args.host}:{args.port} in {dt:.2f}s!", flush=True)

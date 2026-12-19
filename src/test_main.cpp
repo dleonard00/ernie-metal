@@ -204,8 +204,70 @@ int main(int argc, char** argv) {
                    (double)total_new / 160.0, st.accept_pct(),
                    st.draft_ms / 40.0, st.verify_ms / 40.0);
         }
+
+        // Test c8 Adaptive Batched DSpark (8 lazy slots!) + Multi-Slot Cold Burst Prefill!
+        for (int m_cap : {24, 28, 32}) {
+            eng.dspark_cfg().use_q8_draft = true;
+            eng.dspark_cfg().adaptive_prune = true;
+            eng.dspark_cfg().c4_max_draft = 4;
+            eng.dspark_cfg().c8_m_cap = m_cap;
+            eng.dspark_stats().reset();
+            eng.bayes_pruner().reset();
+
+            int32_t slots[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            const int32_t* ptrs[8];
+            uint32_t lens[8];
+            int32_t anchors[8] = {};
+            float temps[8] = {};
+            int32_t top_ks[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+            float top_ps[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+            uint64_t rngs[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            std::vector<int32_t> gens[8];
+            for (int b = 0; b < 8; ++b) {
+                ptrs[b] = prompt_ids.data();
+                lens[b] = (uint32_t)prompt_ids.size();
+            }
+            double t_pf0 = now_s();
+            eng.prefill_batch_cold(slots, ptrs, lens, 8u, true, temps, top_ks, top_ps, rngs, anchors);
+            double pf_ms = (now_s() - t_pf0) * 1000.0;
+            for (int b = 0; b < 8; ++b) gens[b].push_back(anchors[b]);
+
+            double t0 = now_s();
+            int total_new = 0;
+            for (int cyc = 0; cyc < 30; ++cyc) {
+                int32_t em[64], cnts[8], new_anc[8];
+                eng.dspark_batch_step_adaptive(slots, anchors, temps, top_ks, top_ps, rngs, 8u, em, cnts, new_anc);
+                for (int b = 0; b < 8; ++b) {
+                    for (int j = 0; j < cnts[b]; ++j) gens[b].push_back(em[b * 8 + j]);
+                    total_new += cnts[b];
+                    anchors[b] = new_anc[b];
+                }
+            }
+            double dt = now_s() - t0;
+            int worst_diff = -1;
+            for (int b = 0; b < 8; ++b) {
+                int cn = std::min<int>((int)gen.size(), (int)gens[b].size());
+                for (int i = 0; i < cn; ++i) if (gen[i] != gens[b][i]) { worst_diff = i; break; }
+            }
+            const auto& st = eng.dspark_stats();
+            printf("  [c8 ADAPTIVE m_cap=%2d T=0.0] first_diff=%2d | pf8=%.1fms | %6.2f agg tok/s | emit=%.2f/slot/cyc acc=%.1f%% | draft=%.2fms ver=%.2fms\n",
+                   m_cap, worst_diff, pf_ms, (double)total_new / dt,
+                   (double)total_new / 240.0, st.accept_pct(),
+                   st.draft_ms / 30.0, st.verify_ms / 30.0);
+        }
         eng.profile_verify_b7();
-        if (do_prof_r2) eng.profile_r2_all();
+        if (do_prof_r2) {
+            eng.profile_r2_all();
+            // Also measure 4K (4096 & 4636) and 16K (16384 & 18604) cold prefill + exact 16K logit check!
+            for (int plen : {4096, 4636, 16384}) {
+                std::vector<int32_t> pf(plen);
+                for (int i = 0; i < plen; ++i) pf[i] = prompt_ids[i % prompt_ids.size()];
+                double t0 = now_s();
+                int32_t ptok = eng.prefill(pf);
+                double dt = now_s() - t0;
+                printf("[%5d PREFILL] %.3fs -> %.1f tok/s (next_tok=%d)\n", plen, dt, (double)plen / dt, ptok);
+            }
+        }
         return 0;
     }
     if (do_prof_r2) {

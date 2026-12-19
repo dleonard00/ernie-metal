@@ -60,6 +60,7 @@ void mm_residency_release(MMContext* ctx);
 
 // Compute pipeline from loaded metallib
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name);
+int mm_pipelines_create_batch(MMContext* ctx, const char* const* fn_names, MMPipeline** out_pipes, int count);
 void mm_pipeline_destroy(MMPipeline* pipe);
 uint32_t mm_pipeline_max_threads(const MMPipeline* pipe);
 uint32_t mm_pipeline_simd_width(const MMPipeline* pipe);

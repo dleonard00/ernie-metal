@@ -16,7 +16,7 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 
 cmd_start() {
   if url_ready; then echo "ernie-metal already running at ${URL}"; return 0; fi
-  ERNIE_HOST="$HOST" ERNIE_PORT="$PORT" nohup "$DIR/ernie-metal" \
+  ERNIE_HOST="$HOST" ERNIE_PORT="$PORT" nohup caffeinate -dims "$DIR/ernie-metal" \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do

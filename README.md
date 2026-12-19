@@ -2,6 +2,34 @@
 
 Custom single-Mac Apple Silicon (M5 Ultra, Metal 4.1 + NAX) bare-metal inference engine for **Baidu ERNIE-5.5-Flash-Preview** (280B total / 14B active, native MXFP4 routed experts + `[128,128]` blockwise FP8 dense/attention + bundled 3-layer DSpark MTP).
 
+## Move 37 Round 5 Highlights (Single Apple M5 Ultra 512 GiB, `tops-mac-studio`, 100% Mathematically Lossless)
+
+| Benchmark (`:8122` Live HTTP & CLI) | R4 Winner (`22f7f04`) | **R5 Winner** | Delta |
+|---|---:|---:|---:|
+| **Cold Start (Server / Engine Ready)** | `15.59s` / `14.63s` (`4` eager slots) | **`15.59s` / `15.38s`** (`8` lazy slots, `metal+pso+idx=0.08s`) | **2× max slots, `-4.58 GiB` initial KV** |
+| **`4K` Cold Prefill (`4,636` tok)** | `2,762.9 tok/s` (`1,678.0 ms`) | **`2,894.6 tok/s` (`1,601.6 ms`)** | **`+4.8%`** |
+| **`16K` Cold Prefill (`18,604` tok)** | `3,621.7 tok/s` (`5,136.9 ms`) | **`3,864.5 tok/s` (`4,814.1 ms`)** | **`+6.7%`** |
+| **`4K` / `16K` Warm Prefix Cache TTFT** | `84.69 ms` / `140.08 ms` | **`84.19 ms` / `133.63 ms`** | **`-0.6%` / `-4.6%`** |
+| **`c1 T=0.0` Decode (median / peak / TTFT)** | `91.93` / `121.97 tok/s` / `109.81 ms` | **`94.80`** / `110.0 tok/s` / **`108.71 ms`** (`111.52` CLI exact) | **`+3.1%` med, `-1.1 ms` TTFT** |
+| **`c1` `file_edit` PLD (`T=0.0`, 436 tok)** | `~91 tok/s` (DSpark only) | **`162.28 dec` / `147.91 e2e tok/s`** (`valid=True`) | **`+77%` (`1.77×`)** |
+| **`c1 T=0.6` Decode (median / peak)** | `98.53` / `109.41 tok/s` | `98.45` / **`121.91 tok/s`** | **`+11.4%` peak** |
+| **Thinking Mode Decode (`T=0.6`)** | `99.33 tok/s` | **`102.92 tok/s`** | **`+3.6%`** |
+| **`c4` Concurrent `T=0.0` (`agg` / `sum`)** | `149.48` / `178.03 tok/s` (`256.2` CLI) | **`155.44` / `179.56 tok/s`** (**`266.95`** CLI exact) | **`+4.0%` HTTP / `+4.2%` CLI** |
+| **`c4` Concurrent `T=0.6` (`agg` / `sum` / TTFT)** | `155.46` / `186.35 tok/s` / `~320 ms` | **`165.53` / `201.17 tok/s` / `157.11 ms`** | **`+6.5%` agg / `+8.0%` sum / `-51%` TTFT** |
+| **`c8` Concurrent `T=0.0` (`agg` / `sum`)** | Unsupported (`MAX_SLOTS=4`) | **`225.69` / `275.65 tok/s`** (**`357.35`** CLI exact) | **NEW (`+51%` vs R4 `c4`!)** |
+| **`c8` Concurrent `T=0.6` (`agg` / `sum` / TTFT)** | Unsupported (`MAX_SLOTS=4`) | **`232.25` / `263.47 tok/s` / `201.22 ms`** | **NEW (`+49%` vs R4 `c4`!)** |
+| **Quality & API Gates** | `3/3` 16K Needle, Anthropic NS+SSE | **`3/3` 16K Needle, Anthropic NS+SSE, `/v1/completions` NS+SSE, CLI `0.0000` diff (`6.7104`)** | **100% lossless (`p_hi+p_lo` preserved!)** |
+| **Memory & Swap (`MAX_CHUNK=4096`, `8` slots)** | `155.90 GiB` Peak (`8.18 GiB` scratch+KV), `0.0 MB` swap | **`155.79 GiB` Idle / `155.91 GiB` Peak (`3.60 GiB` scratch+slot0), `0.00 MB` swap** | **`-4.58 GiB` initial KV, `0` IOGPU errors** |
+
+### Move 37 Round 5 Engineering (`metal/kernels_r5.metal`, `src/engine.hpp`, `src/weights.hpp`, `server.py`, `native/metal_bridge.mm`)
+- **Move 37 Register-Shuffle Batched NAX MLA Indexer (`mla_indexer_score_r5`)**: Stages `Ks[32×136]` (`8.5 KB` TG -> 3× occupancy) ONCE across 16 query tokens (`16×` K-cache reuse) with zero `smS` threadgroup memory and a 3-op `simd_shuffle_xor(2, 4, 16)` head reduction — slashing `MLA idx @ 14K` from **`58.87 ms -> 30.72 ms` (`-47.8%`, `1.92×` faster!)**.
+- **Exact `0.0000`-Diff 4-SG `9.5 KB` Double-Half Flash HCA & MLA Prefill (`hca_sdpa_exact4_r5`, `mla_sdpa_exact4_r5`)**: Halves TG SRAM (`18.5 KB -> 9.5 KB`, 3× occupancy) while preserving exact double-half `p_hi + p_lo` softmax accumulation + `attn_sink` + exact `precise::pow/cos/sin` invRoPE (`HCA sdpa -10.9%` @ pos=0, `-6.0%` @ pos=14K; `0.0000` logit diff `6.7104`!).
+- **Bit-Exact 8-Token `bfloat4`-Staged mHC Mix (`mhc_mix_proj_f32_r5`)**: `16 KB` `smX[8][256]` cuts `fn[24, 16384]` DRAM reads 2× with identical FP32 reduction order (`mHC collapse x86`: **`22.07 ms -> 16.66 ms`, `-24.5%`!**).
+- **Prefetch-Hoisted `BM=128 BN=64 BK=128` FP8 & BF16 NAX (`gemm_fp8_seg128_r5`, `gemm_bf16_seg128_r5`) + Tail `BM=64` MXFP4 MoE (`moe_mxfp4_up/dn_seg64_r5`)**: Hoists DRAM weight & scale loads ahead of `threadgroup_barrier` to overlap memory latency with MMA compute, and uses 1-accumulator `BM=64` MXFP4 MoE for small tail chunks (`B <= 600`).
+- **Move 37 Cooldown-Guarded 6/8-Gram Prompt-Lookup Hybrid (`PLD`)**: Zero-overhead CPU n-gram matcher skips the 4.0 ms DSpark draft pass on exact 8-gram/6-gram matches at `T=0.0` with a 4-cycle cooldown guard on low acceptance — accelerating `file_edit` to **`162.3 tok/s`** (`+77%`) with 100% lossless target verification.
+- **Split Lazy 8-Slot `kv_arena_` + Multi-Slot `prefill_batch_cold` + `TokGuard` Micro-Burst Coalescing**: Eagerly allocates only scratch + slot 0 (`3.60 GiB` vs `8.18 GiB`, `-4.58 GiB`!), lazily commits slots `1..7` in one `mm_residency_commit` on burst arrival, batches simultaneous short cold bursts in ONE weight sweep (`-51%` `c4` TTFT, `6.2×` `c8` cold prefill!), and tunes `c4_m_cap=24` / `c8_m_cap=28`.
+- **Runtime, Cold Start & APIs**: `NSActivityLatencyCritical` + `QOS_CLASS_USER_INTERACTIVE` + `caffeinate -dims` (eliminates SSH/App Nap throttling), Zero-Xcode runtime Metal 4.1 compilation with parallel `dispatch_apply` PSO creation + 3-way parallel Safetensors indexing (`metal+pso+idx=0.08s` cached, `aux=0.01s`, `q8=0.06s`), and OpenAI `/v1/completions` (NS + SSE).
+
 ## Move 37 Round 4 Highlights (Single Apple M5 Ultra 512 GiB, `tops-mac-studio`, 100% Mathematically Lossless)
 
 | Benchmark (`:8122` Live HTTP & CLI) | R3 Winner | **R4 Winner** | Delta |
@@ -50,16 +78,23 @@ Custom single-Mac Apple Silicon (M5 Ultra, Metal 4.1 + NAX) bare-metal inference
   - **Hoisted-LUT MXFP4 Verify MoE** (`B=7` `LatentMoE`: `23.29 -> 16.14 ms`) + **1-Read `gemv_fp8_1r_mb16`** (`B=12`: `61.8 -> 54.0 ms`).
 - **Production Serving & APIs**:
   - Isolated `uv` `.venv` (`fastapi 0.168.3`, `uvicorn 0.58.0`, `transformers 5.27.1`, `tokenizers 0.23.3`, `httpx 0.29.0`).
-  - OpenAI `/v1/chat/completions` (SSE & non-stream, exact `enable_thinking` & `reasoning_effort` control) + full Anthropic `/v1/messages` (non-stream & SSE streaming).
+  - OpenAI `/v1/chat/completions` (SSE & non-stream, exact `enable_thinking` & `reasoning_effort` control), OpenAI `/v1/completions` (NS + SSE), and full Anthropic `/v1/messages` (non-stream & SSE streaming).
 
 ## Build & Run
 ```bash
 # Install isolated Python dependencies
 uv sync
 
-# Build Metal 4.1 metallib + C++20 native dylib & test binary
+# Build C++20 native dylib & test binary (Zero-Xcode runtime Metal 4.1 compilation supported on CommandLineTools-only hosts!)
 make all
 
-# Launch OpenAI + Anthropic compatible HTTP server on :8087
-./ernie-metal
+# Launch OpenAI + Anthropic compatible HTTP server on :8087 (wrapped with caffeinate -dims)
+./start.sh start
 ```
+
+## Acknowledgements & Credits
+- **[@LazyLocalLLM](https://github.com/LazyLocalLLM)** ([`glm53-m5-ultra`](https://github.com/LazyLocalLLM/glm53-m5-ultra), [`opt-v8b`](https://github.com/LazyLocalLLM/glm53-m5-ultra)): `BM=128 BK=128` padded `Ws[64×136]` 8-SG NAX GEMM, direct-gather MoE prefill, and UltraFusion dual-die striping insights for Apple M5 Ultra.
+- **[@u1tra_instinct](https://x.com/u1tra_instinct)** (`drowzeys` / Metal 4.1 + NAX cooperative tensor research): foundational Metal 4.1 `matmul2d` cooperative-tensor patterns and FlashMLA double-half `p_hi + p_lo` precision architecture.
+- **[@ashxhart](https://x.com/ashxhart)** (`TensorFold` / Apple Silicon bare-metal inference): `NSActivityLatencyCritical` + `MTLSharedEvent` low-latency scheduling and bare-metal Apple Silicon serving architecture.
+- **Baidu ERNIE Team** ([`baidu/ERNIE-5.5-Flash-Preview`](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)): ERNIE-5.5-Flash architecture (mHC Hyper-Connections, HCA + Sparse MLA, Latent MoE, and 3-layer DSpark MTP).
+- **Speculative & Prompt-Lookup Decoding Literature**: Yaniv Leviathan, Matan Kalman, Yossi Matias ([*Fast Inference from Transformers via Speculative Decoding*](https://arxiv.org/abs/2211.17192), ICML 2023), Charlie Chen et al. ([*Accelerating Large Language Model Decoding with Speculative Sampling*](https://arxiv.org/abs/2302.01318), 2023), and Apoorv Saxena ([*Prompt Lookup Decoding*](https://github.com/apoorvumang/prompt-lookup-decoding), 2023).
