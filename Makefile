@@ -9,12 +9,12 @@ LDFLAGS := -lpthread -framework Metal -framework Foundation -framework Accelerat
 HAS_METAL := $(shell xcrun --find metal >/dev/null 2>&1 && echo 1 || echo 0)
 
 ifeq ($(HAS_METAL),1)
-all: build/ernie.metallib build/ernie-test build/libernie_metal.dylib
+all: build/ernie.metallib build/ernie-test build/ernie-http build/libernie_metal.dylib
 else
-all: build/ernie-test build/libernie_metal.dylib
+all: build/ernie-test build/ernie-http build/libernie_metal.dylib
 endif
 
-native: build/ernie-test build/libernie_metal.dylib
+native: build/ernie-test build/ernie-http build/libernie_metal.dylib
 
 build:
 	mkdir -p build
@@ -40,7 +40,10 @@ build/kernels_r4.air: metal/kernels_r4.metal metal/common.metal | build
 build/kernels_r5.air: metal/kernels_r5.metal metal/common.metal | build
 	$(METAL) -c metal/kernels_r5.metal -o $@
 
-build/ernie.metallib: build/kernels_ernie.air build/kernels_prefill.air build/kernels_dspark.air build/kernels_r2.air build/kernels_r3.air build/kernels_r4.air build/kernels_r5.air
+build/kernels_r6.air: metal/kernels_r6.metal metal/common.metal | build
+	$(METAL) -c metal/kernels_r6.metal -o $@
+
+build/ernie.metallib: build/kernels_ernie.air build/kernels_prefill.air build/kernels_dspark.air build/kernels_r2.air build/kernels_r3.air build/kernels_r4.air build/kernels_r5.air build/kernels_r6.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build
@@ -49,10 +52,16 @@ build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build
 build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
 	$(CXX) $(INCLUDES) -c src/test_main.cpp -o $@
 
+build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+	$(CXX) $(INCLUDES) -c src/http_server.cpp -o $@
+
 build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
 	$(CXX) -fPIC $(INCLUDES) -c src/c_api.cpp -o $@
 
 build/ernie-test: build/test_main.o build/metal_bridge.o
+	$(CXX) $^ $(LDFLAGS) -o $@
+
+build/ernie-http: build/http_server.o build/metal_bridge.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
 build/libernie_metal.dylib: build/c_api.o build/metal_bridge.o

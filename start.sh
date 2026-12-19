@@ -31,10 +31,14 @@ cmd_start() {
 cmd_stop() {
   if [[ -f "$PID_FILE" ]]; then
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+    if [[ -n "$pid" ]]; then
+      pkill -TERM -P "$pid" 2>/dev/null || true
+      kill "$pid" 2>/dev/null || true
+    fi
     rm -f "$PID_FILE"
   fi
   for lp in $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    pkill -TERM -P "$lp" 2>/dev/null || true
     kill "$lp" 2>/dev/null || true
   done
   for _ in $(seq 1 20); do
@@ -42,6 +46,7 @@ cmd_stop() {
     sleep 0.5
   done
   for lp in $(lsof -t -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
+    pkill -KILL -P "$lp" 2>/dev/null || true
     kill -9 "$lp" 2>/dev/null || true
   done
 }

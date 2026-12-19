@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
     bool do_layers = false;
     bool do_dspark = false;
     bool do_prof_r2 = false;
+    bool do_ab_r6 = false;
     int gen_steps = 32;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--layers") == 0) do_layers = true;
         else if (std::strcmp(argv[i], "--dspark") == 0) do_dspark = true;
         else if (std::strcmp(argv[i], "--profile-r2") == 0) do_prof_r2 = true;
+        else if (std::strcmp(argv[i], "--ab-r6") == 0) do_ab_r6 = true;
         else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) gen_steps = std::atoi(argv[++i]);
     }
 
@@ -112,6 +114,109 @@ int main(int argc, char** argv) {
     printf("[AR DECODE] %d steps in %.3fs -> %.2f tok/s (wall %.2f ms/tok, gpu %.2f ms/tok)\n",
            timed_steps, t_dec, timed_steps / t_dec,
            (t_dec * 1000.0) / timed_steps, gpu_ms_sum / timed_steps);
+
+    if (do_ab_r6 && eng.has_dspark()) {
+        printf("\n=== R6 Move 37 A/B Sweep: Count-Split nax16_db MoE + c4/c8/c16 ===\n");
+        // First compare Layer-1 single-layer MoE output norm: ver_r3 (999) vs nax16_db (0)
+        for (int thresh : {999, 2, 1, 0}) {
+            eng.dspark_cfg().moe_split_thresh = thresh;
+            eng.reset_kv();
+            eng.forward_tokens(prompt_ids.data(), (uint32_t)prompt_ids.size(), false, 1);
+            char lbl[40];
+            std::snprintf(lbl, sizeof(lbl), "L1 thresh=%3d:", thresh);
+            print_layer_summary(lbl, eng.last_hc_bf16(), (uint32_t)prompt_ids.size() - 1u);
+        }
+        for (int thresh : {999, 2, 1, 0}) {
+            eng.dspark_cfg().moe_split_thresh = thresh;
+            // 1. Exact prefill logit parity check (48-tok prompt -> B=48 goes through B<=96 path!)
+            eng.reset_kv();
+            int32_t ptok = eng.prefill(prompt_ids);
+            const float* plg = eng.last_logits();
+            printf("  [split_thresh=%3d] pf48 top1=(%d, %.4f) | ", thresh, ptok, plg[ptok]);
+
+            // 2. Measure T_verify(B) for B = 7, 16, 20, 24, 32, 48, 64
+            uint32_t saved_seq = eng.seq_len(0);
+            int32_t dtoks[64];
+            for (int i = 0; i < 64; ++i) dtoks[i] = 2029 + i * 7;
+            for (uint32_t bv : {7u, 16u, 20u, 24u, 32u, 48u, 64u}) {
+                double best = 1e9;
+                for (int r = 0; r < 3; ++r) {
+                    eng.reset_kv();
+                    eng.prefill(prompt_ids);
+                    MMCommitTiming tm{};
+                    eng.forward_tokens_slot(0, dtoks, bv, true, -1, &tm, false, false, false);
+                    double ms = (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+                    if (ms < best) best = ms;
+                }
+                printf("B%u=%.2f ", bv, best);
+            }
+            (void)saved_seq;
+            printf("\n");
+            fflush(stdout);
+        }
+
+        // Now sweep c4, c8, c16 with best split_thresh (999 vs 2 vs 1)!
+        for (int thresh : {999, 2, 1}) {
+            eng.dspark_cfg().moe_split_thresh = thresh;
+            eng.dspark_cfg().use_q8_draft = true;
+            eng.dspark_cfg().adaptive_prune = true;
+            eng.dspark_cfg().c4_max_draft = 4;
+            eng.dspark_cfg().c4_m_cap = 24;
+            eng.dspark_cfg().c8_m_cap = 32;
+            eng.dspark_cfg().c16_m_cap = 48;
+            eng.dspark_cfg().c16_max_draft = 2;
+
+            for (int ns : {4, 8, 16}) {
+                eng.dspark_stats().reset();
+                eng.bayes_pruner().reset();
+                int32_t slots[16];
+                const int32_t* ptrs[16];
+                uint32_t lens[16];
+                int32_t anchors[16] = {};
+                float temps[16] = {};
+                int32_t top_ks[16];
+                float top_ps[16];
+                uint64_t rngs[16];
+                std::vector<int32_t> gens[16];
+                for (int b = 0; b < ns; ++b) {
+                    slots[b] = b;
+                    ptrs[b] = prompt_ids.data();
+                    lens[b] = (uint32_t)prompt_ids.size();
+                    top_ks[b] = 1; top_ps[b] = 1.0f; rngs[b] = (uint64_t)(b + 1);
+                }
+                double t_pf0 = now_s();
+                eng.prefill_batch_cold(slots, ptrs, lens, (uint32_t)ns, true, temps, top_ks, top_ps, rngs, anchors);
+                double pf_ms = (now_s() - t_pf0) * 1000.0;
+                for (int b = 0; b < ns; ++b) gens[b].push_back(anchors[b]);
+
+                int cycs = (ns == 16) ? 20 : 25;
+                double t0 = now_s();
+                int total_new = 0;
+                for (int cyc = 0; cyc < cycs; ++cyc) {
+                    int32_t em[128], cnts[16], new_anc[16];
+                    eng.dspark_batch_step_adaptive(slots, anchors, temps, top_ks, top_ps, rngs, (uint32_t)ns, em, cnts, new_anc);
+                    for (int b = 0; b < ns; ++b) {
+                        for (int j = 0; j < cnts[b]; ++j) gens[b].push_back(em[b * 8 + j]);
+                        total_new += cnts[b];
+                        anchors[b] = new_anc[b];
+                    }
+                }
+                double dt = now_s() - t0;
+                int worst_diff = -1;
+                for (int b = 0; b < ns; ++b) {
+                    int cn = std::min<int>((int)gen.size(), (int)gens[b].size());
+                    for (int i = 0; i < cn; ++i) if (gen[i] != gens[b][i]) { worst_diff = i; break; }
+                }
+                const auto& st = eng.dspark_stats();
+                printf("  [thresh=%3d c%2d T=0.0] diff=%2d | pf=%.1fms | %6.2f agg tok/s | emit=%.2f/slot acc=%.1f%% | dft=%.2fms ver=%.2fms\n",
+                       thresh, ns, worst_diff, pf_ms, (double)total_new / dt,
+                       (double)total_new / (double)(ns * cycs), st.accept_pct(),
+                       st.draft_ms / cycs, st.verify_ms / cycs);
+                fflush(stdout);
+            }
+        }
+        return 0;
+    }
 
     if (do_dspark && eng.has_dspark()) {
         struct CfgTest { const char* name; bool q8; bool prune; int blk; float temp; };

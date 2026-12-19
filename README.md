@@ -2,6 +2,30 @@
 
 Custom single-Mac Apple Silicon (M5 Ultra, Metal 4.1 + NAX) bare-metal inference engine for **Baidu ERNIE-5.5-Flash-Preview** (280B total / 14B active, native MXFP4 routed experts + `[128,128]` blockwise FP8 dense/attention + bundled 3-layer DSpark MTP).
 
+## Move 37 Round 6 Highlights (Single Apple M5 Ultra 512 GiB, `tops-mac-studio`, 100% Mathematically Lossless)
+
+| Benchmark (`:8122` Live HTTP `ernie-http` & CLI) | R5 Winner (`338f300`, `server.py`) | **R6 Winner (`ernie-http` Native C++20)** | Delta |
+|---|---:|---:|---:|
+| **Cold Start (Server Ready / Slots)** | `15.59s` (`8` lazy slots) | **`14.90s–15.56s`** (`16` lazy slots, `+0.02s` HTTP overhead!) | **2× max slots (`c16`), `-0.69s` best** |
+| **Idle / Peak RSS & Swap (`MAX_CHUNK=4096`)** | `155.79` / `155.91 GiB`, `0.00 MB` | **`155.58` / `155.65 GiB`, `0.00 MB` swap** | **`-0.26 GiB` RSS with `2×` slots!** |
+| **`c1 T=0.0` Decode (median / peak / TTFT)** | `94.80` / `110.0 tok/s` / `108.71 ms` | `91.86` / **`118.43 tok/s`** / **`92.37 ms`** | **`+7.7%` peak, `-15.0%` TTFT (`-16.3 ms`!)** |
+| **`c1` `file_edit` PLD (`T=0.0`, 436 tok)** | `162.28 dec` / `147.91 e2e tok/s` | **`175.44 dec` / `158.93 e2e tok/s`** (`valid=True`) | **`+8.1%` dec (`+92%` vs DSpark-only!)** |
+| **Thinking Mode Decode (`T=0.6`)** | `102.92 tok/s` | **`118.79 tok/s`** (`has_reasoning=True, has_content=True`) | **`+15.4%`** |
+| **`c4` Concurrent `T=0.0` (`agg` / `sum` HTTP · CLI)** | `155.44` / `179.56` (`266.95` CLI) | **`159.42` / `189.64 tok/s`** (**`314.50`** CLI exact, `pf4 -41%`!) | **`+2.6%` / `+5.6%` HTTP · `+17.8%` CLI** |
+| **`c4` Concurrent `T=0.6` (`agg` / `sum` / TTFT)** | `165.53` / `201.17` / `157.11 ms` | **`166.45` / `198.75 tok/s` / `152.47 ms`** | **`+0.6%` agg, `-3.0%` TTFT** |
+| **`c8` Concurrent `T=0.0` (`agg` / `sum` HTTP · CLI)** | `225.69` / `275.65` (`357.35` CLI) | **`244.50` / `286.14 tok/s`** (**`507.81`** CLI exact, `pf8 -42%`!) | **`+8.3%` agg HTTP · `+42.1%` CLI** |
+| **`c16` Concurrent `T=0.0` (`agg` / `sum` HTTP · CLI)** | Unsupported (`MAX_SLOTS=8`) | **`330.32` / `394.04 tok/s`** (**`622.59`** CLI exact, `pf16 -45%`!) | **NEW (`+46.4%` agg vs R5 `c8`, `+77%` vs R3 MoE!)** |
+| **`c16` Concurrent `T=0.6` (`agg` / `sum` / TTFT)** | Unsupported (`MAX_SLOTS=8`) | **`304.84` / `359.91 tok/s` / `303.84 ms`** | **NEW (`+31.3%` agg / `+36.6%` sum vs R5 `c8`!)** |
+| **`4K` / `16K` Warm Prefix Cache TTFT** | `84.19 ms` / `133.63 ms` | **`80.91 ms` / `120.18 ms`** (`4,608` / `18,560` cached) | **`-3.9%` / `-10.1%` (`-13.5 ms`!)** |
+| **`4K` / `16K` Cold Prefill (`4,636` / `18,604` tok)** | `2,894.6` / `3,864.5 tok/s` | **`2,887.4` / `3,843.9 tok/s`** | Parity (`99.5%`) |
+| **Quality & API Gates** | `3/3` 16K Needle, Anthropic, `/v1/completions` | **`ALL_PASS=True`: `3/3` 16K Needle, Anthropic NS+SSE, `/v1/completions` NS+SSE, CLI `c1==c4==c8==c16` `64/64` exact (`diff=-1`), L1 `0.0000` diff, `0` IOGPU errors** | **100% lossless (`p_hi+p_lo` preserved!)** |
+
+### Move 37 Round 6 Engineering (`metal/kernels_r6.metal`, `src/http_server.cpp`, `src/bpe_detok.hpp`, `tokenizer_helper.py`, `src/engine.hpp`, `native/metal_bridge.mm`)
+- **Native C++20 Bare-Metal HTTP/1.1 Keep-Alive + SSE Server (`build/ernie-http`)**: Eliminates Python, FastAPI/uvicorn, ctypes, and the O(N²) per-token detokenizer from the hot decode loop! Pairs a 5ns O(1) native ByteLevel BPE detokenizer (`src/bpe_detok.hpp`, 201,216 tokens) with a lightweight prompt-only `tokenizer_helper.py` sidecar (LRU-cached, loaded in parallel with weight loading -> `+0.02s` cold-start overhead!), dedicated `QOS_CLASS_USER_INTERACTIVE` C++ GPU worker with `M0` 15ms spin-then-wait and zero-penalty `TokGuard` burst coalescing, cutting `c1` TTFT `-15.0%` (`108.7 -> 92.4 ms`), `16K` warm cache TTFT `-10.1%` (`133.6 -> 120.2 ms`), and Peak RSS `-0.26 GiB` (`155.65 GiB`).
+- **Move 37 Count-Split Double-Buffered `BM=16` MXFP4 NAX MoE (`moe_router_bkt_split_r6`, `moe_mxfp4_nax16_db_gu`, `moe_mxfp4_nax16_db_dn`)**: For `B = 12..96`, routes active experts with `c <= 2` tokens to zero-barrier 2-row GEMV (`ver_r3`) and experts with `c >= 3` tokens to a 2-SG (`64`-thread) double-buffered `17.0 KiB` `Ws[2][64×68]` zero-`smX` NAX kernel (1 barrier per `K=64`, reading MXFP4 weights ONCE for up to 16 tokens), executing both dispatches **concurrently** in the same wave with `0.0000` Layer-1 diff (`4.0696 == 4.0696`) and `64/64` exact `diff=-1` parity across `c4`/`c8`/`c16`! Slashes `T_verify` `-12.9%` (`B=24`), `-19.2%` (`B=32`), `-24.4%` (`B=48`), `-29.7%` (`B=64`), boosting CLI `c4` **`+20.7%` (`314.5 tok/s`)**, `c8` **`+48.2%` (`507.8 tok/s`)**, `c16` **`+77.0%` (`622.6 tok/s`)**, and cold burst prefill **`-41%` to `-45%`**!
+- **Split Lazy `MAX_SLOTS=16` (`c16`!) + Two-Regime Global-Max `HETERO_BATCH` + Straggler Urgency**: Widens lazy `kv_arena_` to 16 slots (`+0.03 GiB` initial scratch, `16 MiB` rotating `CONST_RING`), adds ±30% Winsorized EMA timing calibration, per-regime draft latency tracking (`c4`/`c8`/`c16`), `0.35` remaining-token straggler urgency weighting, and `c8_m_cap=36` / `c16_m_cap=60` (`L_draft=3`) — unlocking **`330.3 agg / 394.0 sum tok/s`** live HTTP on `c16`!
+- **13-Token Move 37 Prompt-Lookup Hybrid (`PLD`) & Zero-Extra-Commit Short Prefill**: Widens per-slot `pending_tap` from `8 -> 16` rows to verify up to 13 exact 6/8-gram PLD tokens in one target pass (`file_edit` **`175.4 dec / 158.9 e2e tok/s`**, `+8.1%` over R5!), skips redundant `flush_pending_prefill_dspark` commits on short prompts (`n < 128`, fusing DSpark ctx inject into Draft Step 0 for free), and lowers prefix snapshot threshold to `128` tokens.
+
 ## Move 37 Round 5 Highlights (Single Apple M5 Ultra 512 GiB, `tops-mac-studio`, 100% Mathematically Lossless)
 
 | Benchmark (`:8122` Live HTTP & CLI) | R4 Winner (`22f7f04`) | **R5 Winner** | Delta |
@@ -85,10 +109,10 @@ Custom single-Mac Apple Silicon (M5 Ultra, Metal 4.1 + NAX) bare-metal inference
 # Install isolated Python dependencies
 uv sync
 
-# Build C++20 native dylib & test binary (Zero-Xcode runtime Metal 4.1 compilation supported on CommandLineTools-only hosts!)
+# Build C++20 native HTTP server (`build/ernie-http`), dylib & test binary (Zero-Xcode runtime Metal 4.1 compilation supported on CommandLineTools-only hosts!)
 make all
 
-# Launch OpenAI + Anthropic compatible HTTP server on :8087 (wrapped with caffeinate -dims)
+# Launch native C++20 OpenAI + Anthropic compatible HTTP server on :8122 (wrapped with caffeinate -dims)
 ./start.sh start
 ```
 

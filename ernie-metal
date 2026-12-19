@@ -30,6 +30,17 @@ if [ -z "$API_KEY" ] && [ -f "$DEFAULT_ENV" ]; then
   API_KEY="$(grep -E '^(OMLX_)?API_KEY=' "$DEFAULT_ENV" | head -1 | cut -d= -f2- | tr -d "\"'")"
 fi
 
+if [ -x "$DIR/build/ernie-http" ] && [ "${ERNIE_USE_PYTHON_SERVER:-0}" != "1" ]; then
+  exec env ERNIE_PYTHON="$DEFAULT_PY" "$DIR/build/ernie-http" \
+    --repo-dir "$DIR" \
+    --model-dir "$MODEL_DIR" \
+    --host "$HOST" \
+    --port "$PORT" \
+    --max-ctx "$MAX_CTX" \
+    --api-key "$API_KEY" \
+    "$@"
+fi
+
 exec "$DEFAULT_PY" "$DIR/server.py" \
   --model-dir "$MODEL_DIR" \
   --host "$HOST" \
