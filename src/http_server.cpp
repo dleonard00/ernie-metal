@@ -112,53 +112,73 @@ struct ParsedPrompt {
 
 class TokenizerClient {
 public:
-    pid_t pid_ = -1;
-    int to_child_ = -1;
-    int from_child_ = -1;
-    FILE* from_fp_ = nullptr;
-    std::mutex mu_;
+    static constexpr int N_WORKERS = 4;
+    struct Worker {
+        pid_t pid = -1;
+        int to_child = -1;
+        int from_child = -1;
+        FILE* from_fp = nullptr;
+        std::mutex mu;
+    };
+    Worker workers_[N_WORKERS];
+    int active_workers_ = 0;
+    std::atomic<uint64_t> rr_{0};
 
     ~TokenizerClient() { stop(); }
 
     bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
-        int p_in[2], p_out[2];
-        if (pipe(p_in) != 0 || pipe(p_out) != 0) return false;
-        pid_t pid = fork();
-        if (pid < 0) return false;
-        if (pid == 0) {
-            dup2(p_in[0], STDIN_FILENO);
-            dup2(p_out[1], STDOUT_FILENO);
-            close(p_in[0]); close(p_in[1]);
-            close(p_out[0]); close(p_out[1]);
-            const char* argv[] = {py_bin.c_str(), helper_script.c_str(), model_dir.c_str(), nullptr};
-            execv(py_bin.c_str(), (char* const*)argv);
-            _exit(127);
+        std::atomic<int> ok_cnt{0};
+        std::thread thrs[N_WORKERS];
+        for (int w = 0; w < N_WORKERS; ++w) {
+            thrs[w] = std::thread([this, w, &py_bin, &helper_script, &model_dir, &ok_cnt]() {
+                int p_in[2], p_out[2];
+                if (pipe(p_in) != 0 || pipe(p_out) != 0) return;
+                pid_t pid = fork();
+                if (pid < 0) return;
+                if (pid == 0) {
+                    dup2(p_in[0], STDIN_FILENO);
+                    dup2(p_out[1], STDOUT_FILENO);
+                    close(p_in[0]); close(p_in[1]);
+                    close(p_out[0]); close(p_out[1]);
+                    const char* argv[] = {py_bin.c_str(), helper_script.c_str(), model_dir.c_str(), nullptr};
+                    execv(py_bin.c_str(), (char* const*)argv);
+                    _exit(127);
+                }
+                close(p_in[0]);
+                close(p_out[1]);
+                workers_[w].pid = pid;
+                workers_[w].to_child = p_in[1];
+                workers_[w].from_child = p_out[0];
+                workers_[w].from_fp = fdopen(workers_[w].from_child, "r");
+                if (!workers_[w].from_fp) return;
+                char buf[256];
+                if (fgets(buf, sizeof(buf), workers_[w].from_fp) && strncmp(buf, "READY", 5) == 0) {
+                    ok_cnt.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
         }
-        close(p_in[0]);
-        close(p_out[1]);
-        pid_ = pid;
-        to_child_ = p_in[1];
-        from_child_ = p_out[0];
-        from_fp_ = fdopen(from_child_, "r");
-        if (!from_fp_) return false;
-        char buf[256];
-        if (!fgets(buf, sizeof(buf), from_fp_) || strncmp(buf, "READY", 5) != 0) {
-            fprintf(stderr, "[ernie-http] tokenizer_helper failed to become READY\n");
+        for (int w = 0; w < N_WORKERS; ++w) thrs[w].join();
+        active_workers_ = ok_cnt.load();
+        if (active_workers_ < N_WORKERS) {
+            fprintf(stderr, "[ernie-http] tokenizer_helper pool failed (%d/%d READY)\n", active_workers_, N_WORKERS);
             return false;
         }
-        fprintf(stderr, "[ernie-http] Prompt tokenizer helper READY (pid=%d)\n", (int)pid_);
+        fprintf(stderr, "[ernie-http] Prompt tokenizer pool READY (%d parallel workers)\n", active_workers_);
         return true;
     }
 
     void stop() {
-        if (to_child_ >= 0) { close(to_child_); to_child_ = -1; }
-        if (from_fp_) { fclose(from_fp_); from_fp_ = nullptr; from_child_ = -1; }
-        if (pid_ > 0) {
-            kill(pid_, SIGTERM);
-            int st = 0;
-            waitpid(pid_, &st, 0);
-            pid_ = -1;
+        for (int w = 0; w < N_WORKERS; ++w) {
+            if (workers_[w].to_child >= 0) { close(workers_[w].to_child); workers_[w].to_child = -1; }
+            if (workers_[w].from_fp) { fclose(workers_[w].from_fp); workers_[w].from_fp = nullptr; workers_[w].from_child = -1; }
+            if (workers_[w].pid > 0) {
+                kill(workers_[w].pid, SIGTERM);
+                int st = 0;
+                waitpid(workers_[w].pid, &st, 0);
+                workers_[w].pid = -1;
+            }
         }
+        active_workers_ = 0;
     }
 
     static bool write_all(int fd, const char* data, size_t len) {
@@ -191,14 +211,16 @@ public:
         }
         line.push_back('\n');
 
+        int wi = (int)(rr_.fetch_add(1, std::memory_order_relaxed) % (uint64_t)N_WORKERS);
+        auto& wk = workers_[wi];
         std::string resp;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (to_child_ < 0 || !from_fp_) { res.error = "tokenizer helper unavailable"; return res; }
-            if (!write_all(to_child_, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
+            std::lock_guard<std::mutex> lk(wk.mu);
+            if (wk.to_child < 0 || !wk.from_fp) { res.error = "tokenizer helper unavailable"; return res; }
+            if (!write_all(wk.to_child, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
             char* lbuf = nullptr;
             size_t cap = 0;
-            ssize_t n = getline(&lbuf, &cap, from_fp_);
+            ssize_t n = getline(&lbuf, &cap, wk.from_fp);
             if (n > 0) resp.assign(lbuf, (size_t)n);
             free(lbuf);
         }
@@ -341,7 +363,7 @@ struct ErnieChannelState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[16] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -497,6 +519,36 @@ public:
         free_slots.push_back(sid);
     }
 
+    // Capacity-aware lowest-ID slot picker:
+    // - Long prompts (>4096 tok) ALWAYS pick lowest-ID full-capacity slot (slot 0!) -> zero realloc stalls!
+    // - Short prompts pick lowest-ID already-allocated slot first -> warm GPU pages & minimal RSS!
+    uint32_t pick_free_slot(uint32_t need_ctx) {
+        size_t best_idx = 0;
+        int best_rank = 999999;
+        for (size_t i = 0; i < free_slots.size(); ++i) {
+            uint32_t sid = free_slots[i];
+            uint32_t cap = eng->slot_capacity((int)sid);
+            int rank = 0;
+            if (need_ctx > ErnieEngine::LAZY_INIT_CAP) {
+                // Tier 0: already full-cap (>= need_ctx), Tier 1: unallocated (alloc once at full), Tier 2: needs grow
+                if (cap >= need_ctx) rank = (int)sid;
+                else if (cap == 0u)  rank = 1000 + (int)sid;
+                else                 rank = 2000 + (int)sid;
+            } else {
+                // Tier 0: already allocated (prefer 4K slots over slot 0 if possible? No, slot 0 is hot for c1!)
+                if (cap > 0u) rank = (int)sid;
+                else          rank = 1000 + (int)sid;
+            }
+            if (rank < best_rank) {
+                best_rank = rank;
+                best_idx = i;
+            }
+        }
+        uint32_t chosen = free_slots[best_idx];
+        free_slots.erase(free_slots.begin() + (ptrdiff_t)best_idx);
+        return chosen;
+    }
+
     void admit_pending() {
         while (!free_slots.empty()) {
             std::vector<std::shared_ptr<GenRequest>> to_admit;
@@ -526,13 +578,13 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Zero-penalty TokGuard burst coalescing: 0.00ms on c1, packs c2..c16 bursts cleanly!
+                // Zero-penalty TokGuard burst coalescing: 0.00ms on c1, packs c2..c32 bursts into ONE cold prefill!
                 uint32_t oc = open_conns.load(std::memory_order_acquire);
                 uint32_t target_bat = std::min((uint32_t)free_slots.size(), std::max(oc, 1u));
                 if (pending.size() < free_slots.size() &&
                     (inflight_tok.load(std::memory_order_acquire) > 0u || (active.empty() && pending.size() < target_bat))) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
-                        inflight_tok.load(std::memory_order_acquire) > 0u ? 35 : 4);
+                        inflight_tok.load(std::memory_order_acquire) > 0u ? 80 : 12);
                     while (!stop_flag.load() && pending.size() < free_slots.size()) {
                         uint32_t itok = inflight_tok.load(std::memory_order_acquire);
                         uint32_t cur_oc = open_conns.load(std::memory_order_acquire);
@@ -587,8 +639,7 @@ public:
                 int32_t first_toks[ErnieEngine::MAX_SLOTS] = {};
 
                 for (uint32_t i = 0; i < B; ++i) {
-                    uint32_t sid = free_slots.back();
-                    free_slots.pop_back();
+                    uint32_t sid = pick_free_slot((uint32_t)bat_reqs[i]->prompt_ids.size() + 64u);
                     sids[i] = (int32_t)sid;
                     ptrs[i] = bat_reqs[i]->prompt_ids.data();
                     lens[i] = (uint32_t)bat_reqs[i]->prompt_ids.size();
@@ -630,8 +681,7 @@ public:
             }
 
             for (auto& req : single_reqs) {
-                uint32_t sid = free_slots.back();
-                free_slots.pop_back();
+                uint32_t sid = pick_free_slot((uint32_t)req->prompt_ids.size() + 64u);
                 WorkerSlot ws;
                 ws.slot = (int32_t)sid;
                 ws.temp = req->temperature;
@@ -673,7 +723,7 @@ public:
     void run() {
         mm_set_qos_interactive();
         std::vector<int32_t> em1;
-        em1.reserve(16);
+        em1.reserve(64);
 
         while (!stop_flag.load()) {
             admit_pending();

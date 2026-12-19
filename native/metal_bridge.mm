@@ -43,7 +43,7 @@ static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) 
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 static constexpr int NUM_BANKS = 3; // 0: layers 0..31 (~168 GiB), 1: layers 32..63 (~163 GiB), 2: dspark (~24 GiB)
 
-static constexpr int MAX_LIBS = 10;
+static constexpr int MAX_LIBS = 12;
 
 struct MMContext {
     id<MTLDevice> device;
@@ -121,7 +121,8 @@ MMContext* mm_init(const char* metallib_path) {
                     @"kernels_r3.metal",
                     @"kernels_r4.metal",
                     @"kernels_r5.metal",
-                    @"kernels_r6.metal"
+                    @"kernels_r6.metal",
+                    @"kernels_r7.metal"
                 ];
                 NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
                 for (NSString* kf in kFiles) {

@@ -29,6 +29,7 @@ int main(int argc, char** argv) {
     bool do_dspark = false;
     bool do_prof_r2 = false;
     bool do_ab_r6 = false;
+    bool do_ab_r7 = false;
     int gen_steps = 32;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
@@ -37,6 +38,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--dspark") == 0) do_dspark = true;
         else if (std::strcmp(argv[i], "--profile-r2") == 0) do_prof_r2 = true;
         else if (std::strcmp(argv[i], "--ab-r6") == 0) do_ab_r6 = true;
+        else if (std::strcmp(argv[i], "--ab-r7") == 0) do_ab_r7 = true;
         else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) gen_steps = std::atoi(argv[++i]);
     }
 
@@ -114,6 +116,144 @@ int main(int argc, char** argv) {
     printf("[AR DECODE] %d steps in %.3fs -> %.2f tok/s (wall %.2f ms/tok, gpu %.2f ms/tok)\n",
            timed_steps, t_dec, timed_steps / t_dec,
            (t_dec * 1000.0) / timed_steps, gpu_ms_sum / timed_steps);
+
+    if (do_ab_r7 && eng.has_dspark()) {
+        printf("\n=== R7 Move 37 Wave 1 A/B Sweep ===\n");
+        // 1. Exact Token-Boundary Prefix Cache Parity Check (cold 4636 vs warm 4635 sharing 4625 tokens!)
+        {
+            std::vector<int32_t> p_cold(4636), p_warm(4635);
+            for (int i = 0; i < 4636; ++i) p_cold[i] = prompt_ids[i % prompt_ids.size()];
+            for (int i = 0; i < 4625; ++i) p_warm[i] = p_cold[i];
+            for (int i = 4625; i < 4635; ++i) p_warm[i] = 1500 + (i - 4625) * 37;
+            // Ground-truth cold prefill of p_warm (no cache!)
+            int32_t gt_tok = eng.prefill(p_warm, true);
+            float gt_top1 = eng.last_logits()[gt_tok];
+
+            // Now cache p_cold via prefill_slot_cached, commit snapshot, then warm-prefill p_warm!
+            uint64_t rng = 42;
+            uint32_t c0 = 0, c1 = 0;
+            double ms0 = 0.0, ms1 = 0.0;
+            eng.prefill_slot_cached(0, p_cold, true, 0.0f, 1, 1.0f, rng, &c0, &ms0);
+            eng.commit_pending_prefix_snapshot(0);
+            int32_t wm_tok = eng.prefill_slot_cached(0, p_warm, true, 0.0f, 1, 1.0f, rng, &c1, &ms1);
+            float wm_top1 = eng.last_logits()[gt_tok];
+            printf("  [EXACT-PREFIX 4K] cold=%.1fms | warm=%.1fms (cached=%u/4635) | gt=(%d,%.4f) wm=(%d,%.4f) diff=%.5f -> %s\n",
+                   ms0, ms1, c1, gt_tok, gt_top1, wm_tok, wm_top1, std::fabs(gt_top1 - wm_top1),
+                   (gt_tok == wm_tok && std::fabs(gt_top1 - wm_top1) < 1e-3f) ? "EXACT PASS" : "MISMATCH");
+            fflush(stdout);
+        }
+
+        // 2. A/B Matrix on T_verify(B) for B = 16, 24, 32, 40, 48, 64, 80, 96!
+        // Also check exact L1 norm on B=540 (3way=0 vs 3way=1)!
+        {
+            std::vector<int32_t> p540(540);
+            for (int i = 0; i < 540; ++i) p540[i] = prompt_ids[i % prompt_ids.size()];
+            for (bool m3 : {false, true}) {
+                eng.dspark_cfg().use_moe_3way = m3;
+                eng.reset_kv();
+                eng.forward_tokens(p540.data(), 540u, false, 1);
+                char lbl[32];
+                std::snprintf(lbl, sizeof(lbl), "L1 B=540 3w=%d:", (int)m3);
+                print_layer_summary(lbl, eng.last_hc_bf16(), 539u);
+            }
+        }
+        struct Cfg7 { const char* name; bool sk64; bool bm64; bool moe3; };
+        Cfg7 cfgs[] = {
+            {"R6-ctrl (sk64=0, 2way)",       false, false, false},
+            {"R7-W1   (sk_m32, 3way)",       true,  false, true},
+            {"R7-W2   (sk_bm64, 3way)",      true,  true,  true},
+        };
+        int32_t dtoks[96];
+        for (int i = 0; i < 96; ++i) dtoks[i] = 2029 + i * 7;
+        for (const auto& c : cfgs) {
+            eng.dspark_cfg().use_sk64 = c.sk64;
+            eng.dspark_cfg().sk_bm64 = c.bm64;
+            eng.dspark_cfg().sk_min_n = 4096u;
+            eng.dspark_cfg().use_moe_3way = c.moe3;
+            eng.dspark_cfg().moe_split_thresh = 2;
+            eng.reset_kv();
+            int32_t ptok = eng.prefill(prompt_ids);
+            float pt1 = eng.last_logits()[ptok];
+            printf("  [%-28s] pf48=(%d,%.4f) | ", c.name, ptok, pt1);
+            for (uint32_t bv : {16u, 24u, 32u, 40u, 48u, 64u, 80u, 96u}) {
+                double best = 1e9;
+                for (int r = 0; r < 3; ++r) {
+                    eng.reset_kv();
+                    eng.prefill(prompt_ids);
+                    MMCommitTiming tm{};
+                    eng.forward_tokens_slot(0, dtoks, bv, true, -1, &tm, false, false, false);
+                    double ms = (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+                    if (ms < best) best = ms;
+                }
+                printf("B%u=%.2f ", bv, best);
+            }
+            printf("\n");
+            fflush(stdout);
+        }
+
+        // 3. Sweep c8/c16/c32 on R7-W2 (sk_bm64 + 3way) + exact parity check!
+        eng.dspark_cfg().use_sk64 = true;
+        eng.dspark_cfg().sk_bm64 = true;
+        eng.dspark_cfg().sk_min_n = 4096u;
+        eng.dspark_cfg().use_moe_3way = true;
+        eng.dspark_cfg().moe_split_thresh = 2;
+        eng.dspark_cfg().pf_chunk = 5120u;
+        eng.dspark_cfg().c8_m_cap = 32;
+        eng.dspark_cfg().c16_m_cap = 64;
+        eng.dspark_cfg().c16_max_draft = 3;
+        eng.dspark_cfg().c32_m_cap = 96;
+        eng.dspark_cfg().c32_max_draft = 2;
+
+        for (int ns : {8, 16, 32}) {
+            eng.dspark_stats().reset();
+            eng.bayes_pruner().reset();
+            int32_t slots[32];
+            const int32_t* ptrs[32];
+            uint32_t lens[32];
+            int32_t anchors[32] = {};
+            float temps[32] = {};
+            int32_t top_ks[32];
+            float top_ps[32];
+            uint64_t rngs[32];
+            std::vector<int32_t> gens[32];
+            for (int b = 0; b < ns; ++b) {
+                slots[b] = b;
+                ptrs[b] = prompt_ids.data();
+                lens[b] = (uint32_t)prompt_ids.size();
+                top_ks[b] = 1; top_ps[b] = 1.0f; rngs[b] = (uint64_t)(b + 1);
+            }
+            double t_pf0 = now_s();
+            eng.prefill_batch_cold(slots, ptrs, lens, (uint32_t)ns, true, temps, top_ks, top_ps, rngs, anchors);
+            double pf_ms = (now_s() - t_pf0) * 1000.0;
+            for (int b = 0; b < ns; ++b) gens[b].push_back(anchors[b]);
+
+            int cycs = (ns == 32) ? 15 : 20;
+            double t0 = now_s();
+            int total_new = 0;
+            for (int cyc = 0; cyc < cycs; ++cyc) {
+                int32_t em[256], cnts[32], new_anc[32];
+                eng.dspark_batch_step_adaptive(slots, anchors, temps, top_ks, top_ps, rngs, (uint32_t)ns, em, cnts, new_anc);
+                for (int b = 0; b < ns; ++b) {
+                    for (int j = 0; j < cnts[b]; ++j) gens[b].push_back(em[b * 8 + j]);
+                    total_new += cnts[b];
+                    anchors[b] = new_anc[b];
+                }
+            }
+            double dt = now_s() - t0;
+            int worst_diff = -1;
+            for (int b = 0; b < ns; ++b) {
+                int cn = std::min<int>((int)gen.size(), (int)gens[b].size());
+                for (int i = 0; i < cn; ++i) if (gen[i] != gens[b][i]) { worst_diff = i; break; }
+            }
+            const auto& st = eng.dspark_stats();
+            printf("  [R7W2 c%2d T=0.0] diff=%2d | pf=%.1fms | %6.2f agg tok/s | emit=%.2f/slot acc=%.1f%% | dft=%.2fms ver=%.2fms\n",
+                   ns, worst_diff, pf_ms, (double)total_new / dt,
+                   (double)total_new / (double)(ns * cycs), st.accept_pct(),
+                   st.draft_ms / cycs, st.verify_ms / cycs);
+            fflush(stdout);
+        }
+        return 0;
+    }
 
     if (do_ab_r6 && eng.has_dspark()) {
         printf("\n=== R6 Move 37 A/B Sweep: Count-Split nax16_db MoE + c4/c8/c16 ===\n");

@@ -2,6 +2,35 @@
 
 Custom single-Mac Apple Silicon (M5 Ultra, Metal 4.1 + NAX) bare-metal inference engine for **Baidu ERNIE-5.5-Flash-Preview** (280B total / 14B active, native MXFP4 routed experts + `[128,128]` blockwise FP8 dense/attention + bundled 3-layer DSpark MTP).
 
+## Move 37 Round 7 Highlights (Single Apple M5 Ultra 512 GiB, `tops-mac-studio`, 100% Mathematically Lossless)
+
+| Benchmark (`:8122` Live HTTP `ernie-http` & CLI) | R6 Baseline (`8828bd4`, 16 slots) | **R7 Winner (32 lazy adaptive slots)** | Delta |
+|---|---:|---:|---:|
+| **Cold Start (Engine / HTTP / Wall)** | `15.56s` (`16` lazy slots) | **`14.40s` / `14.41s` / `14.59s`** (`32` lazy slots, Zero-Xcode Metal 4.1 `0.06s`!) | **`-6.2%` (`-1.0s`!) w/ `2×` slots + 4-worker pool** |
+| **Idle / Peak RSS & Swap (`MAX_CHUNK=5120`)** | `155.58` / `155.65 GiB`, `0.00 MB` | **`155.59` / `155.67 GiB`**, **`0.00 MB` swap** | **`+0.02 GiB` for `2×` slots (`32` vs `16`)!** |
+| **`c1 T=0.0` Decode (median / peak / TTFT)** | `91.86` / `118.43 tok/s` / `92.37 ms` | **`103.14`** / `113.74 tok/s` / **`81.17 ms`** | **`+12.3%` med, `-12.1%` TTFT (`-11.2 ms`!)** |
+| **`c1` `file_edit` Escalating PLD (`T=0.0`, 436 tok)** | `175.44 dec` / `158.93 e2e tok/s` | **`207.83 dec` / `185.26 e2e tok/s`** (`valid=True`) | **`+18.5%` dec / `+16.6%` e2e (`2.0×` vs DSpark!)** |
+| **`c1 T=0.6` Decode (median / peak)** | `90.28` / `121.62 tok/s` | **`97.25`** / `120.19 tok/s` (`127.57` W2 peak) | **`+7.7%` med** |
+| **`c4` Concurrent `T=0.0` TTFT** | `239.32 ms` | **`162.82 ms`** | **`-32.0%` TTFT** |
+| **`c8` Concurrent `T=0.0` (`agg` / `sum` / TTFT · CLI)** | `244.50` / `286.14` / `307.26 ms` (`507.8` CLI) | `242.22` / **`289.16`** / **`210.91 ms`** (**`529.41`** CLI exact) | **`+1.1%` sum, `-31.4%` TTFT · `+4.3%` CLI** |
+| **`c8` Concurrent `T=0.6` (`agg` / `sum`)** | `227.21` / `261.89 tok/s` | **`244.32` / `306.05 tok/s`** | **`+7.5%` agg / `+16.9%` sum!** |
+| **`c16` Concurrent `T=0.0` (`agg` / `sum` / TTFT · CLI)** | `330.32` / `394.04` / `515.46 ms` (`622.6` CLI) | **`380.76` / `439.64 tok/s`** / **`330.78 ms`** (**`832.36`** CLI exact!) | **`+15.3%` agg / `+11.6%` sum / `-35.8%` TTFT · `+33.7%` CLI!** |
+| **`c16` Concurrent `T=0.6` (`agg` / `sum` / TTFT)** | `304.84` / `359.91` / `303.84 ms` | **`342.59` / `389.32 tok/s`** / **`293.23 ms`** | **`+12.4%` agg / `+8.2%` sum / `-3.5%` TTFT!** |
+| **`c32` Concurrent `T=0.0` (`agg` / `sum` / TTFT · CLI)** | Unsupported (`MAX_SLOTS=16`) | **`563.54` / `637.80 tok/s`** / **`555.31 ms`** (**`951.39`** CLI exact!) | **NEW (`+70.6%` agg / `+61.9%` sum over R6 max!)** |
+| **`c32` Concurrent `T=0.6` (`agg` / `sum` / TTFT)** | Unsupported (`MAX_SLOTS=16`) | **`470.46` / `523.37 tok/s`** / **`487.06 ms`** | **NEW (`+54.3%` agg / `+45.4%` sum over R6 max!)** |
+| **Full Backbone `B=40 / 48 / 64 / 80 / 96`** | `80.35 / 83.65 / 90.91 / 98.68 / 105.46 ms` | **`68.34 / 71.42 / 78.33 / 91.44 / 96.63 ms`** | **`-14.9% / -14.6% / -13.8% / -7.3% / -8.4%`!** |
+| **`4K` Cold Prefill (`4,636` tok)** | `2,887.4 tok/s` (`1,605.6 ms`) | **`3,045.3 tok/s` (`1,522.3 ms`)** | **`+5.5%` (single-sweep `MAX_CHUNK=5120`!)** |
+| **`4K` Warm Prefix Cache TTFT** | `80.91 ms` (`4,608` cached) | **`64.11 ms` (`4,620` cached)** | **`-20.8%` (`-16.8 ms`!)** |
+| **`16K` Cold Prefill (`18,604` tok)** | `3,843.9 tok/s` (`4,839.8 ms`) | **`3,917.9 tok/s` (`4,748.4 ms`)** | **`+1.9%` (4 sweeps vs 5!)** |
+| **`16K` Warm Prefix Cache TTFT** | `120.18 ms` (`18,560` cached) | **`87.12 ms` (`18,588` cached)** | **`-27.5%` (`-33.1 ms`!)** |
+| **Quality & API Gates** | `ALL_PASS=True` | **`ALL_PASS=True`: `3/3` 16K Needle, Anthropic NS+SSE, `/v1/completions` NS+SSE, `L1 B=540` `0.0000` diff, CLI `c8/c16/c32` `diff=-1`, Zero-Xcode Runtime Metal 4.1, `0.00 MB` swap, `0` IOGPU errors** | **100% lossless (`p_hi+p_lo` preserved!)** |
+
+### Move 37 Round 7 Engineering (`metal/kernels_r7.metal`, `src/engine.hpp`, `src/http_server.cpp`, `tokenizer_helper.py`, `native/metal_bridge.mm`)
+- **Single-Weight-Read `BM=64` 8-SG Split-K FP8 NAX (`gemm_fp8_nax_sk_m64_r7`) + 3D `BM=32` Split-K (`gemm_fp8_nax_sk_m32_r7`)**: Eliminates the `+19.25 ms` `B=32 -> 40` Split-K cliff across `wo_a`/`wo_b`/`sh_w2`/`fc2_latent`! Uses single-read `BM=64` (`16 KiB` double-buffered `smW[2][64×64]`, 8 SGs -> 16×32/SG zero-spill) for `B=33..64` and 3D `BM=32` Split-K for `B=65..96`, cutting full-backbone verify `-13.8%` to `-14.9%` at `B=40..64` and `-7.3%` to `-8.4%` at `B=80..96`.
+- **3-Bucket Concurrent Wave MXFP4 MoE (`moe_router_bkt_3way_r7`, `moe_build_buckets_3way_r7`, `moe_mxfp4_up/dn_seg64_unsorted_r7`)**: Splits active experts across `B = 12..600` into three concurrent dispatches sharing unsorted `mid[slot]` in a single GPU wave (zero extra barriers, `0.0000` `L1 B=540` diff): `c <= 2` -> zero-barrier 2-row GEMV (`ver_r3`), `3 <= c <= 16` -> 2-SG double-buffered `BM=16` NAX (`nax16_db`), and `c > 16` -> 8-SG `BM=64 BK=128` NAX (`seg64_unsorted_r7`). Combined with Hybrid Split-K, drives CLI `c16` to **`832.36 tok/s` (`+33.7%`)** and NEW `c32` to **`951.39 tok/s`**!
+- **2-Source HCA Window Compressor (`hca_compress_windows_2src_r7`, `hca_comp_write_tail_r7`, `COMP_RING=256`) + `MAX_CHUNK=5120` + Exact Token-Boundary Prefix Cache**: Shrinks per-slot HCA compressor ring `4096 -> 256` (**`-535 MiB` saved per slot!**), unlocking `MAX_CHUNK=5120` (single-sweep `4K` `3,045 tok/s`, 4-sweep `16K` `3,918 tok/s`) at flat RSS AND Exact Token-Boundary Prefix Snapshots (storing the `<=127`-row partial HCA compressor tail in a single contiguous DMA copy = `17.8 MiB`, slashing `4K` warm TTFT `-20.8%` to `64.1 ms` and `16K` warm TTFT `-27.5%` to `87.1 ms`!).
+- **Lazy Adaptive-Capacity `MAX_SLOTS=32` (`c32`!) + Capacity-Aware `pick_free_slot()` + 4-Worker Pre-Warmed `TokenizerPool` + Dual-Regime `BayesPruner` + Escalating `15 -> 31 -> 47` PLD**: Eagerly allocates only `slot 0` at `max_ctx`, lazily materializes `slots 1..31` at `4096` tokens (`~240 MiB/slot`, auto-growing via single-CB GPU DMA if needed) -> **`563.5 agg / 637.8 sum tok/s`** live HTTP `c32` at `155.67 GiB` Peak RSS (`+0.02 GiB` for `2×` slots!). Pre-warming Jinja2 across 4 parallel tokenizer workers cuts `c1` TTFT `-12.1%` (`81.2 ms`) and `c16` TTFT `-35.8%` (`330.8 ms`); separate greedy/stochastic `BayesPruner` tables eliminate cross-temperature bias; escalating `15 -> 31 -> 47` PLD pushes `file_edit` to **`207.8 dec / 185.3 e2e tok/s` (`+18.5%`)** losslessly!
+
 ## Move 37 Round 6 Highlights (Single Apple M5 Ultra 512 GiB, `tops-mac-studio`, 100% Mathematically Lossless)
 
 | Benchmark (`:8122` Live HTTP `ernie-http` & CLI) | R5 Winner (`338f300`, `server.py`) | **R6 Winner (`ernie-http` Native C++20)** | Delta |
