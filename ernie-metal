@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
+
+DEFAULT_MODEL="$HOME/models/baidu/ERNIE-5.5-Flash-Preview"
+DEFAULT_ENV="${ERNIE_ENV_FILE:-$DIR/.env}"
+
+if [ -n "${ERNIE_PYTHON:-}" ] && [ -x "$ERNIE_PYTHON" ]; then
+  DEFAULT_PY="$ERNIE_PYTHON"
+elif [ -x "$DIR/.venv/bin/python" ]; then
+  DEFAULT_PY="$DIR/.venv/bin/python"
+else
+  DEFAULT_PY="python3"
+fi
+
+MODEL_DIR="${ERNIE_MODEL_DIR:-${MODEL_DIR:-$DEFAULT_MODEL}}"
+PORT="${ERNIE_PORT:-8087}"
+HOST="${ERNIE_HOST:-0.0.0.0}"
+MAX_CTX="${ERNIE_MAX_CTX:-20480}"
+
+API_KEY="${OMLX_API_KEY:-${API_KEY:-}}"
+if [ -z "$API_KEY" ] && [ "${ERNIE_NO_AUTH:-0}" != "1" ] && [ -f "$DEFAULT_ENV" ]; then
+  API_KEY="$(grep -E '^(OMLX_)?API_KEY=' "$DEFAULT_ENV" | head -1 | cut -d= -f2- | tr -d "\"'")"
+fi
+
+if [ -x "$DIR/build/ernie-http" ] && [ "${ERNIE_USE_PYTHON_SERVER:-0}" != "1" ]; then
+  exec env ERNIE_PYTHON="$DEFAULT_PY" "$DIR/build/ernie-http" \
+    --repo-dir "$DIR" \
+    --model-dir "$MODEL_DIR" \
+    --host "$HOST" \
+    --port "$PORT" \
+    --max-ctx "$MAX_CTX" \
+    --api-key "$API_KEY" \
+    "$@"
+fi
+
+exec "$DEFAULT_PY" "$DIR/server.py" \
+  --model-dir "$MODEL_DIR" \
+  --host "$HOST" \
+  --port "$PORT" \
+  --max-ctx "$MAX_CTX" \
+  --api-key "$API_KEY" \
+  "$@"
