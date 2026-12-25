@@ -77,13 +77,7 @@ inline void r5_load_a_dev(thread P& pa, const device bfloat* p0, const device bf
 }
 
 inline void r5_apply_hca_invrope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base) {
-    const float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    const float theta = -pos * inv_freq;
-    const float c = metal::precise::cos(theta);
-    const float s = metal::precise::sin(theta);
-    const float nx0 = x0 * c - x1 * s;
-    const float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, true);
 }
 
 // ============================================================================
@@ -359,6 +353,7 @@ struct HcaFlashR5Params {
     uint32_t compress_ratio;
     float scale;
     float rope_base;
+    uint32_t local_mask;
 };
 
 [[max_total_threads_per_threadgroup(128)]]
@@ -427,7 +422,7 @@ kernel void hca_sdpa_exact4_r5(
     const auto stage = [&](int t, int b) {
         const uint at = (uint)(t * GM_BK) + tid;
         int k = INVALID_KEY;
-        if (at < loc_len)           k = (int)(loc_start + at);
+        if (at < loc_len)           k = (int)((loc_start + at) & p.local_mask);
         else if (at < (uint)count)  k = -(int)(at - loc_len) - 1;
         key_at[b][tid] = k;
     };

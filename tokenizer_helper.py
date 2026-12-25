@@ -44,18 +44,22 @@ def main():
         tok = load_ernie_tokenizer(model_dir)
     enc_fn = getattr(tok, "encode_text", None) or tok.encode
     MAX_CACHE = 32
+    MAX_CACHE_TEXT_BYTES = 262144  # keep long-context (>256KB) prompts out of multi-entry caches (prevents 8-worker RSS bloat!)
     full_cache: "OrderedDict[str, tuple[list[int], bool]]" = OrderedDict()
+    last_long_cache: "tuple[str, list[int], bool] | None" = None
     seg_cache: "OrderedDict[tuple[bool, str], list[int]]" = OrderedDict()
     pfx_cache: "OrderedDict[str, list[int]]" = OrderedDict()
 
     def encode_seg_cached(seg) -> list[int]:
         txt = seg.text
         allow_sp = bool(getattr(seg, "allow_special", False))
-        key = (allow_sp, txt)
-        hit_s = seg_cache.get(key)
-        if hit_s is not None:
-            seg_cache.move_to_end(key)
-            return hit_s
+        cacheable_seg = (len(txt) <= 131072)
+        key = (allow_sp, txt) if cacheable_seg else None
+        if key is not None:
+            hit_s = seg_cache.get(key)
+            if hit_s is not None:
+                seg_cache.move_to_end(key)
+                return hit_s
         if not allow_sp and len(txt) >= 1024:
             j = txt.rfind("\n\n")
             if j > 256:
@@ -65,21 +69,25 @@ def main():
                 if end < len(txt):
                     pfx = txt[:end]
                     suf = txt[end:]
-                    p_ids = pfx_cache.get(pfx)
-                    if p_ids is not None:
-                        pfx_cache.move_to_end(pfx)
+                    if len(pfx) <= MAX_CACHE_TEXT_BYTES:
+                        p_ids = pfx_cache.get(pfx)
+                        if p_ids is not None:
+                            pfx_cache.move_to_end(pfx)
+                        else:
+                            p_ids = list(enc_fn(pfx))
+                            pfx_cache[pfx] = p_ids
+                            if len(pfx_cache) > 16:
+                                pfx_cache.popitem(last=False)
+                        res_ids = p_ids + list(enc_fn(suf))
                     else:
-                        p_ids = list(enc_fn(pfx))
-                        pfx_cache[pfx] = p_ids
-                        if len(pfx_cache) > 32:
-                            pfx_cache.popitem(last=False)
-                    res_ids = p_ids + list(enc_fn(suf))
-                    seg_cache[key] = res_ids
-                    if len(seg_cache) > 64:
-                        seg_cache.popitem(last=False)
+                        res_ids = list(enc_fn(pfx)) + list(enc_fn(suf))
+                    if key is not None:
+                        seg_cache[key] = res_ids
+                        if len(seg_cache) > 64:
+                            seg_cache.popitem(last=False)
                     return res_ids
         res_ids = list(tok.encode_segments([seg]))
-        if len(txt) <= 131072:
+        if key is not None:
             seg_cache[key] = res_ids
             if len(seg_cache) > 64:
                 seg_cache.popitem(last=False)
@@ -183,10 +191,12 @@ def main():
                     separators=(",", ":"),
                     ensure_ascii=False,
                 )
-                hit = full_cache.get(cache_key)
+                hit = full_cache.get(cache_key) if len(cache_key) <= MAX_CACHE_TEXT_BYTES else None
                 if hit is not None:
                     full_cache.move_to_end(cache_key)
                     ids, starts_in_think = hit
+                elif last_long_cache is not None and last_long_cache[0] == cache_key:
+                    ids, starts_in_think = last_long_cache[1], last_long_cache[2]
                 else:
                     kwargs = {"add_generation_prompt": True}
                     if tools:
@@ -200,9 +210,12 @@ def main():
                     for seg in rendered.segments:
                         ids.extend(encode_seg_cached(seg))
                     starts_in_think = bool(ids and ids[-1] == TOK_THINK_OPEN)
-                    full_cache[cache_key] = (ids, starts_in_think)
-                    if len(full_cache) > MAX_CACHE:
-                        full_cache.popitem(last=False)
+                    if len(cache_key) <= MAX_CACHE_TEXT_BYTES:
+                        full_cache[cache_key] = (ids, starts_in_think)
+                        if len(full_cache) > MAX_CACHE:
+                            full_cache.popitem(last=False)
+                    else:
+                        last_long_cache = (cache_key, ids, starts_in_think)
 
             out = {
                 "ok": True,

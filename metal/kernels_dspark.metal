@@ -6,14 +6,7 @@
 // ============================================================================
 
 inline void apply_dspark_rope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base, bool inverse) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = pos * inv_freq;
-    if (inverse) theta = -theta;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, inverse);
 }
 
 struct DSparkPrepParams {
@@ -60,7 +53,8 @@ struct DSparkAttnParams {
     uint32_t ctx_len;     // total cached ctx_kv entries (0 .. ctx_len - 1)
     uint32_t window_size; // sliding window over ctx_kv (e.g. 128 or 1024 or full)
     float scale;          // 512^-0.5
-    float rope_base;      // 160000.0 or 8000000.0
+    float rope_base;      // 8000000.0
+    uint32_t ctx_mask;    // ring mask for ctx_kv (511)
 };
 
 // Non-causal DSpark HCA cross+self attention:
@@ -108,7 +102,7 @@ kernel void dspark_hca_sdpa_invrope(
 
     for (uint idx = sg; idx < total_kv; idx += 4u) {
         device const bfloat* kvp = (idx < n_ctx)
-            ? (ctx_kv + (uint64_t)(ctx_start + idx) * 512u + lane * 16u)
+            ? (ctx_kv + (uint64_t)((ctx_start + idx) & p.ctx_mask) * 512u + lane * 16u)
             : (blk_kv + (uint64_t)(idx - n_ctx) * 512u + lane * 16u);
 
         ulong2 u0 = *(device const ulong2*)(kvp);

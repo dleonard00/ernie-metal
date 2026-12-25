@@ -58,13 +58,7 @@ inline void r9_load_a_dev(thread CT& pa, device const bfloat* a0, device const b
 }
 
 inline void r9_apply_hca_invrope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base) {
-    const float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    const float theta = -pos * inv_freq;
-    const float c = metal::precise::cos(theta);
-    const float s = metal::precise::sin(theta);
-    const float nx0 = x0 * c - x1 * s;
-    const float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, true);
 }
 
 inline uint r9_stripe_bijection(uint tid, uint num_tiles) {
@@ -632,6 +626,7 @@ struct HcaFlashR9Params {
     uint32_t compress_ratio;
     float scale;
     float rope_base;
+    uint32_t local_mask;
 };
 
 [[max_total_threads_per_threadgroup(256)]]
@@ -702,7 +697,7 @@ kernel void hca_sdpa_exact8_bk128_r9(
         if (tid < (uint)GM_BK) {
             const uint at = (uint)(t * GM_BK) + tid;
             int k = INVALID_KEY;
-            if (at < loc_len)          k = (int)(loc_start + at);
+            if (at < loc_len)          k = (int)((loc_start + at) & p.local_mask);
             else if (at < (uint)count) k = -(int)(at - loc_len) - 1;
             key_at[b][tid] = k;
         }
@@ -995,7 +990,7 @@ struct HcaRagDescR9 {
     uint32_t row_off;
     uint32_t row_len;
     uint32_t start_pos;
-    uint32_t pad;
+    uint32_t local_mask;
 };
 
 struct HcaRagParamsR9 {
@@ -1081,7 +1076,7 @@ kernel void hca_sdpa_exact4_rag_r9(
     const auto stage = [&](int t, int b) {
         const uint at = (uint)(t * GM_BK) + tid;
         int k = INVALID_KEY;
-        if (at < loc_len)          k = (int)(loc_start + at);
+        if (at < loc_len)          k = (int)((loc_start + at) & d.local_mask);
         else if (at < (uint)count) k = -(int)(at - loc_len) - 1;
         key_at[b][tid] = k;
     };

@@ -77,22 +77,11 @@ inline void r8_load_a_dev(thread P& pa, const device bfloat* p0, const device bf
 }
 
 inline void r8_apply_hca_rope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base, bool inverse) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = pos * inv_freq;
-    if (inverse) theta = -theta;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, inverse);
 }
 
 inline float2 r8_apply_hca_invrope_f2(float2 xy, uint pair_idx, float pos, float base) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = -pos * inv_freq;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    return float2(xy.x * c - xy.y * s, xy.x * s + xy.y * c);
+    return ernie_rope_f2(xy, pair_idx, pos, base, true);
 }
 
 // ============================================================================
@@ -107,7 +96,7 @@ struct HcaRagDescR8 {
     uint32_t row_off;
     uint32_t row_len;
     uint32_t start_pos;
-    uint32_t pad;
+    uint32_t local_mask;
 };
 
 struct HcaRagParamsR8 {
@@ -156,7 +145,7 @@ kernel void hca_kv_comp_write_rag_r8(
     if (i0 >= 448u) {
         r8_apply_hca_rope_pair(v0, v1, (i0 - 448u) >> 1, (float)pos, p.rope_base, false);
     }
-    device bfloat* dst = d.local_kv + (uint64_t)pos * 512u;
+    device bfloat* dst = d.local_kv + (uint64_t)(pos & d.local_mask) * 512u;
     dst[i0]      = (bfloat)v0;
     dst[i0 + 1u] = (bfloat)v1;
 
@@ -245,7 +234,7 @@ kernel void hca_sdpa_fast_rag_r8(
 
     for (uint idx = sg; idx < total_kv; idx += 4u) {
         device const bfloat* kvp = (idx < loc_len)
-            ? (d.local_kv  + (uint64_t)(loc_start + idx) * 512u + lane * 16u)
+            ? (d.local_kv  + (uint64_t)((loc_start + idx) & d.local_mask) * 512u + lane * 16u)
             : (d.pooled_kv + (uint64_t)(idx - loc_len)   * 512u + lane * 16u);
         ulong2 ku0 = *(device const ulong2*)(kvp), ku1 = *(device const ulong2*)(kvp + 8u);
         float4 k0 = float4(as_type<bfloat4>(ku0.x)), k1 = float4(as_type<bfloat4>(ku0.y));
@@ -386,7 +375,7 @@ kernel void mla_kv_idx_write_rag_r8(
 
     if (tid < 32u) {
         float x0 = buf[tid], x1 = buf[tid + 32u];
-        float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)tid / 64.0f);
+        float inv_freq = ernie_rope_inv_freq(tid, p.rope_base);
         float theta = (float)pos * inv_freq;
         float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
         buf[tid]       = x0 * c - x1 * s;
@@ -420,7 +409,7 @@ kernel void mla_q_pe_rope_rag_r8(
     device const bfloat* qh = q_full + ((uint64_t)row * 64u + h) * 256u + 192u;
     float x0 = (float)qh[lane * 2u];
     float x1 = (float)qh[lane * 2u + 1u];
-    float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)lane / 64.0f);
+    float inv_freq = ernie_rope_inv_freq(lane, p.rope_base);
     float theta = (float)pos * inv_freq;
     float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
     device bfloat* dst = q_pe + ((uint64_t)row * 64u + h) * 64u;
@@ -529,6 +518,7 @@ struct DsInjParamsR8 {
     uint32_t ml;       // 0, 1, 2
     float    eps;
     float    rope_base;
+    uint32_t ctx_mask;
 };
 
 // Gather all slots' pending_tap rows into contiguous dst_tap [total_S, 3*4096] BF16!
@@ -586,7 +576,7 @@ kernel void hca_kv_inject_rag_r8(
         r8_apply_hca_rope_pair(v0, v1, (i0 - 448u) >> 1, (float)pos, p.rope_base, false);
     }
     device bfloat* base = (p.ml == 0u) ? d.ctx_kv0 : ((p.ml == 1u) ? d.ctx_kv1 : d.ctx_kv2);
-    device bfloat* dst = base + (uint64_t)pos * 512u;
+    device bfloat* dst = base + (uint64_t)(pos & p.ctx_mask) * 512u;
     dst[i0]      = (bfloat)v0;
     dst[i0 + 1u] = (bfloat)v1;
 }
@@ -604,6 +594,7 @@ struct DsAttnParamsR8 {
     float    eps;
     float    rope_base;
     float    scale;
+    uint32_t ctx_mask;
 };
 
 // 3D Ragged DSpark block KV norm + RoPE (Grid = (L, 1, n_slots), TG = 256)
@@ -714,7 +705,7 @@ kernel void dspark_sdpa_fast_rag_r8(
 
     for (uint idx = sg; idx < total_kv; idx += 4u) {
         device const bfloat* kvp = (idx < n_ctx)
-            ? (d.ctx_kv + (uint64_t)(ctx_start + idx) * 512u + lane * 16u)
+            ? (d.ctx_kv + (uint64_t)((ctx_start + idx) & p.ctx_mask) * 512u + lane * 16u)
             : (blk_kv   + (uint64_t)(d.row_off + idx - n_ctx) * 512u + lane * 16u);
         ulong2 ku0 = *(device const ulong2*)(kvp), ku1 = *(device const ulong2*)(kvp + 8u);
         float4 k0 = float4(as_type<bfloat4>(ku0.x)), k1 = float4(as_type<bfloat4>(ku0.y));

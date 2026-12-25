@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
                           : (std::getenv("MODEL_DIR") ? std::getenv("MODEL_DIR")
                           : (std::string(home_env ? home_env : ".") + "/models/baidu/ERNIE-5.5-Flash-Preview"));
     std::string metallib  = "build/ernie.metallib";
+    uint32_t max_ctx      = std::getenv("ERNIE_MAX_CTX") ? (uint32_t)std::atoi(std::getenv("ERNIE_MAX_CTX")) : ErnieEngine::DEFAULT_MAX_CTX;
     bool do_layers = false;
     bool do_dspark = false;
     bool do_prof_r2 = false;
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_dir = argv[++i];
         else if (std::strcmp(argv[i], "--metallib") == 0 && i + 1 < argc) metallib = argv[++i];
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--layers") == 0) do_layers = true;
         else if (std::strcmp(argv[i], "--dspark") == 0) do_dspark = true;
         else if (std::strcmp(argv[i], "--profile-r2") == 0) do_prof_r2 = true;
@@ -56,7 +58,7 @@ int main(int argc, char** argv) {
     }
 
     ErnieEngine eng;
-    if (!eng.init(model_dir, metallib, 20480u, do_dspark)) {
+    if (!eng.init(model_dir, metallib, max_ctx, do_dspark)) {
         fprintf(stderr, "Engine init failed!\n");
         return 1;
     }

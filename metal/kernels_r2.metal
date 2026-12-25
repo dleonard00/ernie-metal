@@ -920,16 +920,11 @@ struct HcaFlashParams {
     uint32_t compress_ratio; // 128
     float scale;             // 512^-0.5
     float rope_base;         // 160000.0
+    uint32_t local_mask;     // ring mask (4095 or 8191)
 };
 
 inline void apply_hca_invrope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = -pos * inv_freq;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, true);
 }
 
 // Online-Flash NAX HCA Attention + Exact attn_sink + Zero-Shuffle Fused Inverse RoPE on dims 448..511!
@@ -1002,7 +997,7 @@ kernel void hca_sdpa_mpp_pf(
             const uint at = (uint)(t * GM_BK) + tid;
             int k = INVALID_KEY;
             if (at < loc_len) {
-                k = (int)(loc_start + at);
+                k = (int)((loc_start + at) & p.local_mask);
             } else if (at < (uint)count) {
                 k = -(int)(at - loc_len) - 1;
             }
@@ -1208,7 +1203,7 @@ kernel void mla_q_pe_rope_only(
     device const bfloat* qh = q_full + ((uint64_t)b * 64u + h) * 256u + 192u;
     float x0 = (float)qh[lane * 2u];
     float x1 = (float)qh[lane * 2u + 1u];
-    float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)lane / 64.0f);
+    float inv_freq = ernie_rope_inv_freq(lane, p.rope_base);
     float theta = (float)(p.start_pos + b) * inv_freq;
     float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
     device bfloat* dst = q_pe + ((uint64_t)b * 64u + h) * 64u;

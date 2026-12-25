@@ -21,10 +21,10 @@ static inline double now_s() {
 }
 
 struct HcaLayerCache {
-    Slice local_kv;    // [max_ctx, 512] BF16
-    Slice pooled_kv;   // [max_ctx/128 + 1, 512] BF16
-    Slice comp_kv;     // [1024, 512] F32 (ring buffer indexed by pos & 1023)
-    Slice comp_gate;   // [1024, 512] F32
+    Slice local_kv;    // [local_ring, 512] BF16 (ring buffer indexed by pos & local_mask)
+    Slice pooled_kv;   // [max_ctx/128 + 2, 512] BF16
+    Slice comp_kv;     // [COMP_RING, 512] F32 (ring buffer indexed by pos & 255)
+    Slice comp_gate;   // [COMP_RING, 512] F32
 };
 
 struct MlaLayerCache {
@@ -33,68 +33,111 @@ struct MlaLayerCache {
     Slice idx_k;       // [max_ctx, 128] BF16
 };
 
-struct KVCacheSlot {
-    uint32_t max_ctx = 0;
-    uint32_t seq_len = 0;
-    HcaLayerCache hca[ErnieConfig::NUM_LAYERS];
-    MlaLayerCache mla[ErnieConfig::NUM_LAYERS];
-    static constexpr uint32_t COMP_RING = 256u; // 2-source compressor shrinks ring 4096->256 (-535 MiB/slot!)
-
-    void allocate(MetalArena& arena, uint32_t max_context) {
-        max_ctx = max_context;
-        seq_len = 0;
-        uint32_t max_wins = (max_ctx / ErnieConfig::COMPRESS_RATIO) + 2u;
-        for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
-            if (!ErnieConfig::is_mla_layer(l)) {
-                hca[l].local_kv  = arena.alloc((size_t)max_ctx * 512 * 2);
-                hca[l].pooled_kv = arena.alloc((size_t)max_wins * 512 * 2);
-                hca[l].comp_kv   = arena.alloc((size_t)COMP_RING * 512 * sizeof(float));
-                hca[l].comp_gate = arena.alloc((size_t)COMP_RING * 512 * sizeof(float));
-            } else {
-                mla[l].kv    = arena.alloc((size_t)max_ctx * 512 * 2);
-                mla[l].kpe   = arena.alloc((size_t)max_ctx * 64 * 2);
-                mla[l].idx_k = arena.alloc((size_t)max_ctx * 128 * 2);
-            }
-        }
-    }
-};
-
 struct DSparkCacheSlot {
-    Slice ctx_kv[ErnieConfig::MTP_LAYERS]; // [max_ctx, 512] BF16 per MTP layer
+    static constexpr uint32_t DS_CTX_RING = 512u; // power-of-2 ring (>= 256 max inject + 128 window)
+    static constexpr uint32_t DS_CTX_MASK = DS_CTX_RING - 1u;
+
+    Slice ctx_kv[ErnieConfig::MTP_LAYERS]; // [DS_CTX_RING, 512] BF16 per MTP layer (1.5 MiB total/slot!)
     Slice pending_tap;                     // [tap_cap, 12288] BF16 per-slot pending verify taps (slot0=128 for 127-tok PLD!)
     uint32_t tap_cap = 0;
     uint32_t ctx_len = 0;
     uint32_t pending_n = 0;
 
-    void allocate(MetalArena& arena, uint32_t max_context, uint32_t tap_rows = 64u) {
+    void allocate(MetalArena& arena, uint32_t /*max_context*/, uint32_t tap_rows = 64u) {
         ctx_len = 0;
         pending_n = 0;
         tap_cap = tap_rows;
         for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
-            ctx_kv[ml] = arena.alloc((size_t)max_context * 512 * 2);
+            ctx_kv[ml] = arena.alloc((size_t)DS_CTX_RING * 512u * 2u);
         }
         pending_tap = arena.alloc((size_t)tap_rows * 3ull * ErnieConfig::H * 2ull);
     }
 };
 
+struct KVCacheSlot {
+    static constexpr uint32_t COMP_RING = 256u; // 2-source compressor shrinks ring 4096->256 (-535 MiB/slot!)
+    static constexpr uint32_t HCA_LOCAL_RING_SMALL = 4096u; // lazy 4K slot
+    static constexpr uint32_t HCA_LOCAL_RING_LARGE = 8192u; // >= MAX_CHUNK(5120) + WINDOW_SIZE(128) = 5248
+
+    uint32_t max_ctx = 0;
+    uint32_t seq_len = 0;
+    uint32_t local_ring = 0;
+    uint32_t local_mask = 0;
+    HcaLayerCache hca[ErnieConfig::NUM_LAYERS];
+    MlaLayerCache mla[ErnieConfig::NUM_LAYERS];
+
+    static constexpr uint32_t local_ring_for(uint32_t max_context) {
+        return (max_context <= HCA_LOCAL_RING_SMALL) ? HCA_LOCAL_RING_SMALL : HCA_LOCAL_RING_LARGE;
+    }
+
+    static inline size_t align_arena(size_t bytes) {
+        size_t a = (bytes + MetalArena::ALIGN - 1ull) & ~(MetalArena::ALIGN - 1ull);
+        return a ? a : MetalArena::ALIGN;
+    }
+
+    static size_t estimate_bytes(uint32_t max_context, bool with_dspark, uint32_t tap_rows = 16u) {
+        uint32_t ring = local_ring_for(max_context);
+        uint32_t max_wins = (max_context / ErnieConfig::COMPRESS_RATIO) + 2u;
+        size_t per_hca = align_arena((size_t)ring * 512u * 2u)
+                       + align_arena((size_t)max_wins * 512u * 2u)
+                       + 2ull * align_arena((size_t)COMP_RING * 512u * sizeof(float));
+        size_t per_mla = align_arena((size_t)max_context * 512u * 2u)
+                       + align_arena((size_t)max_context * 64u * 2u)
+                       + align_arena((size_t)max_context * 128u * 2u);
+        size_t n_hca = 0, n_mla = 0;
+        for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
+            if (ErnieConfig::is_mla_layer(l)) ++n_mla;
+            else ++n_hca;
+        }
+        size_t total = n_hca * per_hca + n_mla * per_mla;
+        if (with_dspark) {
+            total += (size_t)ErnieConfig::MTP_LAYERS * align_arena((size_t)DSparkCacheSlot::DS_CTX_RING * 512u * 2u);
+            if (tap_rows > 0u) total += align_arena((size_t)tap_rows * 3ull * ErnieConfig::H * 2ull);
+        }
+        return total;
+    }
+
+    void allocate(MetalArena& arena, uint32_t max_context) {
+        max_ctx = max_context;
+        seq_len = 0;
+        local_ring = local_ring_for(max_context);
+        local_mask = local_ring - 1u;
+        uint32_t max_wins = (max_ctx / ErnieConfig::COMPRESS_RATIO) + 2u;
+        for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
+            if (!ErnieConfig::is_mla_layer(l)) {
+                hca[l].local_kv  = arena.alloc((size_t)local_ring * 512u * 2u);
+                hca[l].pooled_kv = arena.alloc((size_t)max_wins * 512u * 2u);
+                hca[l].comp_kv   = arena.alloc((size_t)COMP_RING * 512u * sizeof(float));
+                hca[l].comp_gate = arena.alloc((size_t)COMP_RING * 512u * sizeof(float));
+            } else {
+                mla[l].kv    = arena.alloc((size_t)max_ctx * 512u * 2u);
+                mla[l].kpe   = arena.alloc((size_t)max_ctx * 64u * 2u);
+                mla[l].idx_k = arena.alloc((size_t)max_ctx * 128u * 2u);
+            }
+        }
+    }
+};
+
 // Exact Token-Boundary Prefix Cache snapshot!
-// Stores append-only KV tensors up to `len` PLUS the <=127-row partial HCA compressor tail
-// [floor(len/128)*128 .. len-1] (only 17.8 MiB!), so ANY match inside [win_base..len] restores
-// at EXACT token granularity (100% bit-exact!) and earlier matches fall back to 128-aligned!
+// Owned per-snapshot MetalArena sized strictly to `snap_len` (NOT max_ctx_!), using ring-buffered
+// HCA local_kv & DSpark ctx_kv and LRU eviction under MAX_PREFIX_BYTES (24 GiB).
 struct PrefixSnapshot {
+    std::unique_ptr<MetalArena> arena;
     std::vector<int32_t> tokens; // exact length = len
     uint32_t len = 0;
-    uint32_t cap = 0; // max allocated token capacity (reusable slot in GPU p_arena_!)
+    uint32_t cap = 0;        // exact token capacity (= snap_len)
+    uint32_t local_ring = 0; // 4096 or 8192
+    size_t   bytes = 0;
     bool has_ds = false;
     int32_t greedy_first_tok = -1; // exact greedy argmax after tokens[0..len-1] for <2ms exact-repeat TTFT!
-    Slice hca_local[ErnieConfig::NUM_LAYERS];     // [cap, 512] BF16
-    Slice hca_pooled[ErnieConfig::NUM_LAYERS];    // [cap/128, 512] BF16
+    Slice hca_local[ErnieConfig::NUM_LAYERS];     // [local_ring, 512] BF16
+    Slice hca_pooled[ErnieConfig::NUM_LAYERS];    // [cap/128 + 2, 512] BF16
     Slice hca_comp_kv[ErnieConfig::NUM_LAYERS];   // [128, 512] F32 (partial last-window tail!)
     Slice hca_comp_gate[ErnieConfig::NUM_LAYERS]; // [128, 512] F32 (partial last-window tail!)
     Slice mla_kv[ErnieConfig::NUM_LAYERS];        // [cap, 512] BF16
     Slice mla_kpe[ErnieConfig::NUM_LAYERS];       // [cap, 64] BF16
     Slice mla_idx_k[ErnieConfig::NUM_LAYERS];     // [cap, 128] BF16
-    Slice ds_ctx_kv[ErnieConfig::MTP_LAYERS];     // [cap, 512] BF16
+    Slice ds_ctx_kv[ErnieConfig::MTP_LAYERS];     // [DS_CTX_RING, 512] BF16
 };
 
 struct DSparkConfig {
@@ -379,7 +422,27 @@ public:
     static constexpr uint32_t MAX_SLOTS = 64u;
     static constexpr uint32_t MAX_VER_B = 192u;
     static constexpr uint32_t LAZY_INIT_CAP = 4096u;
+    static constexpr uint32_t SLOT0_INIT_CAP = 32768u;
+    static constexpr uint32_t DEFAULT_MAX_CTX = 1048576u;
+    static constexpr size_t   IDX_SCORES_CAP_FLOATS = 128ull * 1024ull * 1024ull; // 512 MiB fixed scratch (>= 320 MiB o_abs alias)
     static constexpr size_t   MAX_PREFIX_ENTRIES = 4u;
+    static constexpr size_t   MAX_PREFIX_BYTES = 24ull << 30; // 24 GiB prefix-cache budget
+
+    static uint32_t next_slot_tier(uint32_t need, uint32_t max_ctx) {
+        static constexpr uint32_t TIERS[] = {4096u, 32768u, 131072u, 262144u, 524288u, 1048576u};
+        for (uint32_t t : TIERS) {
+            if (t >= need) return std::min(t, max_ctx);
+        }
+        return max_ctx;
+    }
+
+    static uint32_t adaptive_pf_chunk(uint32_t base_chunk, size_t off) {
+        uint32_t ch = std::max(512u, std::min(MAX_CHUNK, base_chunk));
+        if (off >= 524288u) return std::min(ch, 1024u);
+        if (off >= 262144u) return std::min(ch, 1536u);
+        if (off >= 131072u) return std::min(ch, 2048u);
+        return ch;
+    }
 
     struct DistEntry {
         int32_t id;
@@ -579,10 +642,14 @@ public:
     ~ErnieEngine() { destroy(); }
 
     bool init(const std::string& model_dir, const std::string& metallib_path,
-              uint32_t max_ctx = 20480u, bool load_dspark = true, uint32_t num_slots = MAX_SLOTS) {
+              uint32_t max_ctx = DEFAULT_MAX_CTX, bool load_dspark = true, uint32_t num_slots = MAX_SLOTS) {
         double t0 = now_s();
         num_slots_ = std::max(1u, std::min(MAX_SLOTS, num_slots));
-        max_ctx_ = max_ctx;
+        max_ctx_ = std::max(256u, std::min(DEFAULT_MAX_CTX, max_ctx));
+        if (const char* ev = std::getenv("ERNIE_KV_BUDGET_GB")) {
+            long gb = std::atol(ev);
+            if (gb >= 8 && gb <= 380) kv_budget_bytes_ = (size_t)gb << 30;
+        }
 
         mm_set_qos_interactive();
 
@@ -817,19 +884,21 @@ public:
         at_ = mm_argtable_create(ctx_, 16);
 
         // Pre-allocate scratch + slot 0 BEFORE w_.load() so mm_residency_commit() runs ONCE (saves ~1.2s cold start!)
-        kv_arena_ = new MetalArena(ctx_, 3ull << 30, 3ull << 30, false, false);
+        kv_arena_ = new MetalArena(ctx_, 3200ull << 20, 3200ull << 20, false, false);
         alloc_scratch(*kv_arena_, max_ctx_);
         for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
             slot_arenas_[s] = nullptr;
             slot_allocated_[s] = false;
             pld_streak_[s] = 0;
         }
-        // Allocate slot 0 KV + DSpark without redundant residency commit (w_.load commits all buffers in one shot!)
+        // Allocate slot 0 KV + DSpark at SLOT0_INIT_CAP (32K = ~0.59 GiB cold!) and grow lazily up to max_ctx_
         {
-            size_t slab_bytes = (max_ctx_ <= LAZY_INIT_CAP) ? (280ull << 20) : (1200ull << 20);
-            slot_arenas_[0] = new MetalArena(ctx_, slab_bytes, slab_bytes, false, false);
-            kv_[0].allocate(*slot_arenas_[0], max_ctx_);
-            if (load_dspark) ds_kv_[0].allocate(*slot_arenas_[0], max_ctx_, 128u);
+            uint32_t cap0 = std::min(max_ctx_, SLOT0_INIT_CAP);
+            size_t est = KVCacheSlot::estimate_bytes(cap0, load_dspark, 128u);
+            size_t slab_bytes = std::min<size_t>(est, (size_t)(4ull << 30));
+            slot_arenas_[0] = new MetalArena(ctx_, slab_bytes, est, false, false);
+            kv_[0].allocate(*slot_arenas_[0], cap0);
+            if (load_dspark) ds_kv_[0].allocate(*slot_arenas_[0], cap0, 128u);
             slot_allocated_[0] = true;
         }
         double t_after_kv = now_s();
@@ -878,51 +947,122 @@ public:
         return kv_[slot].max_ctx;
     }
 
+    size_t total_kv_bytes() const {
+        size_t sum = prefix_cache_bytes_;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if (slot_arenas_[s]) sum += slot_arenas_[s]->total_allocated_bytes();
+        }
+        return sum;
+    }
+
+    // Reclaim prefix cache entries & idle large KV slots so total KV stays safely inside kv_budget_bytes_!
+    void reclaim_idle_slots_if_needed(const std::vector<uint32_t>& free_slots, size_t need_bytes) {
+        if (total_kv_bytes() + need_bytes <= kv_budget_bytes_) return;
+        bool freed_any = false;
+        while (!prefix_cache_.empty() && total_kv_bytes() + need_bytes > kv_budget_bytes_) {
+            prefix_cache_bytes_ -= prefix_cache_.front()->bytes;
+            prefix_cache_.pop_front();
+            freed_any = true;
+        }
+        if (total_kv_bytes() + need_bytes > kv_budget_bytes_) {
+            std::vector<std::pair<size_t, uint32_t>> cands;
+            cands.reserve(free_slots.size());
+            for (uint32_t s : free_slots) {
+                if (s < MAX_SLOTS && slot_allocated_[s] && slot_arenas_[s]) {
+                    size_t sb = slot_arenas_[s]->total_allocated_bytes();
+                    if (s == 0u && kv_[s].max_ctx <= SLOT0_INIT_CAP) continue;
+                    cands.push_back({sb, s});
+                }
+            }
+            std::sort(cands.begin(), cands.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (const auto& c : cands) {
+                if (total_kv_bytes() + need_bytes <= kv_budget_bytes_) break;
+                uint32_t s = c.second;
+                delete slot_arenas_[s];
+                slot_arenas_[s] = nullptr;
+                slot_allocated_[s] = false;
+                kv_[s] = {};
+                ds_kv_[s] = {};
+                pending_pf_ds_n_[s] = 0u;
+                pending_snap_len_[s] = 0u;
+                pending_restore_snap_[s].reset();
+                pending_restore_len_[s] = 0u;
+                live_exact_len_[s] = 0u;
+                live_exact_first_tok_[s] = -1;
+                history_[s].clear();
+                freed_any = true;
+            }
+        }
+        if (freed_any) mm_residency_commit(ctx_);
+    }
+
     void ensure_slot_capacity(int slot, uint32_t need_ctx, bool commit = true) {
         if (slot < 0 || slot >= (int)MAX_SLOTS) return;
         uint32_t req = std::min(max_ctx_, std::max(need_ctx, 1u));
+        uint32_t tap_rows = (slot == 0) ? 128u : 16u;
         if (!slot_allocated_[slot]) {
-            uint32_t cap = (slot == 0 || req > LAZY_INIT_CAP || max_ctx_ <= LAZY_INIT_CAP) ? max_ctx_ : LAZY_INIT_CAP;
-            size_t slab_bytes = (cap <= LAZY_INIT_CAP) ? (280ull << 20) : (1200ull << 20);
-            slot_arenas_[slot] = new MetalArena(ctx_, slab_bytes, slab_bytes, false, false);
+            uint32_t min_cap = (slot == 0) ? std::min(max_ctx_, SLOT0_INIT_CAP) : LAZY_INIT_CAP;
+            uint32_t cap = next_slot_tier(std::max(req, min_cap), max_ctx_);
+            size_t est = KVCacheSlot::estimate_bytes(cap, w_.dspark.loaded, tap_rows);
+            size_t slab_bytes = std::min<size_t>(est, (size_t)(4ull << 30));
+            slot_arenas_[slot] = new MetalArena(ctx_, slab_bytes, est, false, false);
             kv_[slot].allocate(*slot_arenas_[slot], cap);
-            if (w_.dspark.loaded) ds_kv_[slot].allocate(*slot_arenas_[slot], cap, (slot == 0) ? 128u : 16u);
+            if (w_.dspark.loaded) ds_kv_[slot].allocate(*slot_arenas_[slot], cap, tap_rows);
             slot_allocated_[slot] = true;
             if (commit) mm_residency_commit(ctx_);
             return;
         }
         if (kv_[slot].max_ctx >= req) return;
 
-        // Grow lazy 4K slot -> full max_ctx_ via single-CB GPU DMA!
+        // Grow slot to next elastic tier (4K -> 32K -> 131K -> 262K -> 524K -> 1M)!
+        uint32_t new_cap = next_slot_tier(req, max_ctx_);
         uint32_t old_seq = kv_[slot].seq_len;
         uint32_t old_ds_len = ds_kv_[slot].ctx_len;
         uint32_t old_ds_pend = ds_kv_[slot].pending_n;
+        bool has_live_state = (old_seq > 0u) || (w_.dspark.loaded && (old_ds_len > 0u || old_ds_pend > 0u));
+
+        size_t est = KVCacheSlot::estimate_bytes(new_cap, w_.dspark.loaded, tap_rows);
+        size_t slab_bytes = std::min<size_t>(est, (size_t)(4ull << 30));
+
+        if (!has_live_state) {
+            // Empty slot: free old arena FIRST to avoid transient peak RSS overlap!
+            delete slot_arenas_[slot];
+            slot_arenas_[slot] = new MetalArena(ctx_, slab_bytes, est, false, false);
+            kv_[slot].allocate(*slot_arenas_[slot], new_cap);
+            if (w_.dspark.loaded) ds_kv_[slot].allocate(*slot_arenas_[slot], new_cap, tap_rows);
+            if (commit) mm_residency_commit(ctx_);
+            return;
+        }
+
         KVCacheSlot old_kv = kv_[slot];
         DSparkCacheSlot old_ds = ds_kv_[slot];
         MetalArena* old_arena = slot_arenas_[slot];
 
-        size_t slab_bytes = 1200ull << 20;
-        MetalArena* new_arena = new MetalArena(ctx_, slab_bytes, slab_bytes, false, false);
+        MetalArena* new_arena = new MetalArena(ctx_, slab_bytes, est, false, false);
         KVCacheSlot new_kv;
-        new_kv.allocate(*new_arena, max_ctx_);
+        new_kv.allocate(*new_arena, new_cap);
         new_kv.seq_len = old_seq;
         DSparkCacheSlot new_ds;
         if (w_.dspark.loaded) {
-            new_ds.allocate(*new_arena, max_ctx_, (slot == 0) ? 128u : 16u);
+            new_ds.allocate(*new_arena, new_cap, tap_rows);
             new_ds.ctx_len = old_ds_len;
             new_ds.pending_n = old_ds_pend;
         }
         mm_residency_commit(ctx_);
 
-        if (old_seq > 0u || (w_.dspark.loaded && (old_ds_len > 0u || old_ds_pend > 0u))) {
+        {
             uint32_t n_wins = old_seq / ErnieConfig::COMPRESS_RATIO;
+            uint32_t loc_cnt = std::min<uint32_t>(old_seq, old_kv.local_ring);
+            uint32_t loc_first = old_seq - loc_cnt;
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
             if (old_seq > 0u) {
                 for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
                     if (!ErnieConfig::is_mla_layer(l)) {
-                        mm_enc_copy_buf(ctx_, old_kv.hca[l].local_kv.buf, old_kv.hca[l].local_kv.offset,
-                                        new_kv.hca[l].local_kv.buf, new_kv.hca[l].local_kv.offset, (size_t)old_seq * 512u * 2u);
+                        encode_copy_ring_rows(old_kv.hca[l].local_kv, old_kv.local_mask,
+                                              new_kv.hca[l].local_kv, new_kv.local_mask,
+                                              loc_first, loc_cnt, 512u * 2u);
                         if (n_wins > 0u) {
                             mm_enc_copy_buf(ctx_, old_kv.hca[l].pooled_kv.buf, old_kv.hca[l].pooled_kv.offset,
                                             new_kv.hca[l].pooled_kv.buf, new_kv.hca[l].pooled_kv.offset, (size_t)n_wins * 512u * 2u);
@@ -943,12 +1083,12 @@ public:
             }
             if (w_.dspark.loaded) {
                 if (old_ds_len > 0u) {
-                    uint32_t ds_s = (old_ds_len > 256u) ? (old_ds_len - 256u) : 0u;
-                    size_t off = (size_t)ds_s * 512u * 2u;
-                    size_t sz  = (size_t)(old_ds_len - ds_s) * 512u * 2u;
+                    uint32_t ds_cnt = std::min<uint32_t>(old_ds_len, DSparkCacheSlot::DS_CTX_RING);
+                    uint32_t ds_first = old_ds_len - ds_cnt;
                     for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
-                        mm_enc_copy_buf(ctx_, old_ds.ctx_kv[ml].buf, old_ds.ctx_kv[ml].offset + off,
-                                        new_ds.ctx_kv[ml].buf, new_ds.ctx_kv[ml].offset + off, sz);
+                        encode_copy_ring_rows(old_ds.ctx_kv[ml], DSparkCacheSlot::DS_CTX_MASK,
+                                              new_ds.ctx_kv[ml], DSparkCacheSlot::DS_CTX_MASK,
+                                              ds_first, ds_cnt, 512u * 2u);
                     }
                 }
                 if (old_ds_pend > 0u) {
@@ -965,10 +1105,11 @@ public:
         kv_[slot] = new_kv;
         if (w_.dspark.loaded) ds_kv_[slot] = new_ds;
         delete old_arena;
+        mm_residency_commit(ctx_);
     }
 
     void ensure_slot_allocated(int slot, bool commit = true) {
-        ensure_slot_capacity(slot, (slot == 0) ? max_ctx_ : 1u, commit);
+        ensure_slot_capacity(slot, (slot == 0) ? std::min(max_ctx_, SLOT0_INIT_CAP) : 1u, commit);
     }
 
     void ensure_slots_allocated(const int32_t* slots, uint32_t B_slots) {
@@ -976,7 +1117,7 @@ public:
         for (uint32_t b = 0; b < B_slots; ++b) {
             int s = slots[b];
             if (s >= 0 && s < (int)MAX_SLOTS && !slot_allocated_[s]) {
-                ensure_slot_capacity(s, (s == 0) ? max_ctx_ : 1u, false);
+                ensure_slot_capacity(s, (s == 0) ? std::min(max_ctx_, SLOT0_INIT_CAP) : 1u, false);
                 any = true;
             }
         }
@@ -985,9 +1126,10 @@ public:
 
     void destroy() {
         if (!ctx_) return;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) pending_restore_snap_[s].reset();
         prefix_cache_.clear();
+        prefix_cache_bytes_ = 0;
         mm_residency_release(ctx_);
-        delete p_arena_; p_arena_ = nullptr;
         for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
             delete slot_arenas_[s];
             slot_arenas_[s] = nullptr;
@@ -1006,7 +1148,7 @@ public:
         ds_kv_[slot].ctx_len = 0;
         ds_kv_[slot].pending_n = 0;
         pending_pf_ds_n_[slot] = 0;
-        pending_restore_snap_[slot] = nullptr;
+        pending_restore_snap_[slot].reset();
         pending_restore_len_[slot] = 0;
         live_exact_len_[slot] = 0;
         live_exact_first_tok_[slot] = -1;
@@ -1073,7 +1215,7 @@ public:
 
             encode_mhc_collapse(h_cur->gpu_addr, lw.attn_hc, lw.attn_norm.gpu_addr, B);
             if (!lw.is_mla) {
-                encode_hca_attn(lw.hca, kvs.hca[l], B, start_pos, br1_off);
+                encode_hca_attn(lw.hca, kvs.hca[l], kvs.local_mask, B, start_pos, br1_off);
             } else {
                 encode_mla_attn(lw.mla, kvs.mla[l], B, start_pos, br1_off);
             }
@@ -1149,6 +1291,12 @@ public:
     void forward_batch_decode(const int32_t* slots, const int32_t* ids, uint32_t B,
                               int32_t* argmax_out = nullptr, MMCommitTiming* timing = nullptr) {
         ensure_slots_allocated(slots, B);
+        for (uint32_t b = 0; b < B; ++b) {
+            int s = slots[b];
+            if (kv_[s].seq_len + 2u > kv_[s].max_ctx && kv_[s].max_ctx < max_ctx_) {
+                ensure_slot_capacity(s, kv_[s].seq_len + 2u, true);
+            }
+        }
         std::memcpy(s_token_ids_.cpu_ptr, ids, B * sizeof(int32_t));
         uint32_t pos[MAX_SLOTS];
         for (uint32_t b = 0; b < B; ++b) pos[b] = kv_[slots[b]].seq_len;
@@ -1243,8 +1391,8 @@ public:
                 mm_enc_barrier(ctx_);
                 for (uint32_t b = 0; b < B; ++b) {
                     auto& dss = ds_kv_[slots[b]];
-                    struct { uint32_t B, start_pos; float eps, rope_base; } hp{
-                        1u, dss.ctx_len, ErnieConfig::RMS_EPS, ds_cfg_.rope_base
+                    struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                        1u, dss.ctx_len, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
                     };
                     bind_and_dispatch(pso_hca_kv_,
                                       {s_kv_tmp_.gpu_addr + (uint64_t)b * 512ull * 2ull,
@@ -1282,7 +1430,7 @@ public:
         //    When temp <= 0.0f (greedy) and prompt_ids[0..n-1] matches live slot OR a saved snapshot
         //    with its exact deterministic greedy_first_tok, emit first_tok IMMEDIATELY and defer
         //    any snapshot KV restore until AFTER first_tok is flushed over SSE!
-        pending_restore_snap_[slot] = nullptr;
+        pending_restore_snap_[slot].reset();
         pending_restore_len_[slot] = 0u;
         pending_restore_ds_[slot] = false;
         if (temp <= 0.0f && n >= 128u) {
@@ -1292,8 +1440,12 @@ public:
                 uint32_t live_seq = kv_[slot].seq_len;
                 uint32_t live_ds  = (for_dspark && w_.dspark.loaded) ? ds_kv_[slot].ctx_len : live_seq;
                 uint32_t win_base = ((uint32_t)n / ErnieConfig::COMPRESS_RATIO) * ErnieConfig::COMPRESS_RATIO;
+                bool hca_ring_ok = (live_seq <= (uint32_t)n + (kv_[slot].local_ring - ErnieConfig::WINDOW_SIZE));
+                bool ds_ring_ok  = (!for_dspark || !w_.dspark.loaded ||
+                                    live_ds <= (uint32_t)n + (DSparkCacheSlot::DS_CTX_RING - ErnieConfig::WINDOW_SIZE));
                 if (h_live.size() >= n && live_seq >= n && live_ds >= n &&
                     live_seq <= win_base + KVCacheSlot::COMP_RING &&
+                    hca_ring_ok && ds_ring_ok &&
                     std::memcmp(h_live.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) {
                     int32_t ftok = live_exact_first_tok_[slot];
                     kv_[slot].seq_len = (uint32_t)n;
@@ -1318,11 +1470,10 @@ public:
                     std::memcmp(snap.tokens.data(), prompt_ids.data(), n * sizeof(int32_t)) == 0) {
                     int32_t ftok = snap.greedy_first_tok;
                     // Touch LRU (move to back)
-                    auto ptr = std::move(prefix_cache_[i]);
-                    PrefixSnapshot* raw = ptr.get();
+                    auto ptr = prefix_cache_[i];
                     prefix_cache_.erase(prefix_cache_.begin() + i);
-                    prefix_cache_.push_back(std::move(ptr));
-                    pending_restore_snap_[slot] = raw;
+                    prefix_cache_.push_back(ptr);
+                    pending_restore_snap_[slot] = ptr;
                     pending_restore_len_[slot] = (uint32_t)n;
                     pending_restore_ds_[slot] = for_dspark;
                     pending_snap_len_[slot] = 0u;
@@ -1341,8 +1492,7 @@ public:
         }
 
         // 0C. Move 37 R8 Zero-Copy Live-Slot Exact Sub-Prefix Match (0.000 ms KV restore!)
-        //    When `slot` ALREADY holds live HCA/MLA/DSpark KV matching prompt_ids[0..live_lcp-1]
-        //    and either live_lcp is 128-aligned or its partial HCA comp window is still intact in COMP_RING=256!
+        //    Guard both HCA local_kv ring AND DSpark ctx_kv ring intactness before zero-copy reuse!
         uint32_t live_usable = 0u;
         {
             const auto& h_live = history_[slot];
@@ -1355,14 +1505,18 @@ public:
                 uint32_t win_base = (lcp / ErnieConfig::COMPRESS_RATIO) * ErnieConfig::COMPRESS_RATIO;
                 // Partial HCA comp window [win_base..lcp-1] is intact in COMP_RING=256 iff live_seq - win_base <= 256!
                 if (lcp >= 128u) {
-                    live_usable = (live_seq <= win_base + KVCacheSlot::COMP_RING) ? lcp : win_base;
+                    uint32_t cand = (live_seq <= win_base + KVCacheSlot::COMP_RING) ? lcp : win_base;
+                    bool hca_ring_ok = (live_seq <= cand + (kv_[slot].local_ring - ErnieConfig::WINDOW_SIZE));
+                    bool ds_ring_ok  = (!for_dspark || !w_.dspark.loaded ||
+                                        live_ds <= cand + (DSparkCacheSlot::DS_CTX_RING - ErnieConfig::WINDOW_SIZE) ||
+                                        (n - (size_t)cand >= (size_t)ErnieConfig::WINDOW_SIZE));
+                    if (cand >= 128u && hca_ring_ok && ds_ring_ok) live_usable = cand;
                 }
             }
         }
 
         // 1. Search prefix cache for longest exact match strictly < n!
-        //    If lcp >= win_base(snap.len), restore EXACT lcp (using saved <=127-row HCA comp tail!);
-        //    otherwise fall back to exact 128-token block boundary floor(lcp/128)*128.
+        //    Verify both HCA local_kv ring AND DSpark ctx_kv ring are intact for `usable`.
         uint32_t best_cached = 0;
         int best_idx = -1;
         for (int i = (int)prefix_cache_.size() - 1; i >= 0; --i) {
@@ -1374,6 +1528,12 @@ public:
             uint32_t usable = (lcp >= (size_t)win_base)
                 ? (uint32_t)lcp
                 : (uint32_t)((lcp / ErnieConfig::COMPRESS_RATIO) * ErnieConfig::COMPRESS_RATIO);
+            if (usable < 128u) continue;
+            bool hca_ring_ok = (snap.len <= usable + (snap.local_ring - ErnieConfig::WINDOW_SIZE));
+            bool ds_ring_ok  = (!for_dspark || !w_.dspark.loaded ||
+                                (snap.has_ds && snap.len <= usable + (DSparkCacheSlot::DS_CTX_RING - ErnieConfig::WINDOW_SIZE)) ||
+                                (n - (size_t)usable >= (size_t)ErnieConfig::WINDOW_SIZE));
+            if (!hca_ring_ok || !ds_ring_ok) continue;
             if (usable > best_cached) {
                 best_cached = usable;
                 best_idx = i;
@@ -1397,7 +1557,7 @@ public:
             if (best_idx >= 0 && best_cached > 0u) {
                 restore_prefix_snapshot(slot, *prefix_cache_[best_idx], best_cached, for_dspark);
                 // Touch LRU (move to back)
-                auto ptr = std::move(prefix_cache_[best_idx]);
+                auto ptr = prefix_cache_[best_idx];
                 prefix_cache_.erase(prefix_cache_.begin() + best_idx);
                 prefix_cache_.push_back(std::move(ptr));
             }
@@ -1411,8 +1571,8 @@ public:
         size_t off = best_cached;
         int32_t next_tok = -1;
         pending_pf_ds_n_[slot] = 0u;
-        uint32_t max_ch = std::max(512u, std::min(MAX_CHUNK, ds_cfg_.pf_chunk));
         while (off < n) {
+            uint32_t max_ch = adaptive_pf_chunk(ds_cfg_.pf_chunk, off);
             uint32_t chunk = (uint32_t)std::min<size_t>(max_ch, n - off);
             bool is_last = (off + chunk == n);
             bool need_ds = for_dspark && w_.dspark.loaded && (off + chunk > ds_start_idx);
@@ -1487,10 +1647,9 @@ public:
     void commit_pending_prefix_snapshot(int slot, bool done_now = false) {
         if (slot < 0 || slot >= (int)MAX_SLOTS) return;
         if (pending_restore_snap_[slot] != nullptr) {
-            const PrefixSnapshot* snap = pending_restore_snap_[slot];
+            std::shared_ptr<PrefixSnapshot> snap = std::move(pending_restore_snap_[slot]);
             uint32_t rlen = pending_restore_len_[slot];
             bool rds = pending_restore_ds_[slot];
-            pending_restore_snap_[slot] = nullptr;
             pending_restore_len_[slot] = 0u;
             if (!done_now) {
                 reset_slot(slot);
@@ -1527,7 +1686,12 @@ public:
         }
         if (B_tot == 0u || B_tot > MAX_CHUNK) return false;
         ensure_slots_allocated(slots, B_slots);
-        for (uint32_t b = 0; b < B_slots; ++b) reset_slot(slots[b]);
+        for (uint32_t b = 0; b < B_slots; ++b) {
+            if (lens[b] + 64u > kv_[slots[b]].max_ctx) {
+                ensure_slot_capacity(slots[b], std::min(max_ctx_, lens[b] + 64u), true);
+            }
+            reset_slot(slots[b]);
+        }
         for (uint32_t s = 0; s < num_slots_; ++s) {
             if (pending_pf_ds_n_[s] > 0u) flush_pending_prefill_dspark((int)s);
         }
@@ -1591,14 +1755,16 @@ public:
                                   &rp, sizeof(rp), B_tot, 1, 1, 256);
                 mm_enc_barrier(ctx_);
             }
-            uint32_t max_len = 0u;
+            uint32_t max_keep = 0u;
             if (ds_cfg_.use_rag3d_r8 && B_slots >= 2u) {
                 DsInjDescHost* descs = (DsInjDescHost*)s_rag_inj_desc_.cpu_ptr;
                 for (uint32_t b = 0; b < B_slots; ++b) {
                     auto& dss = ds_kv_[slots[b]];
+                    uint32_t keep = std::min<uint32_t>(lens[b], 256u);
+                    uint32_t skip = lens[b] - keep;
                     descs[b] = {0ull, dss.ctx_kv[0].gpu_addr, dss.ctx_kv[1].gpu_addr, dss.ctx_kv[2].gpu_addr,
-                                offs[b], lens[b], 0u, 0u};
-                    if (lens[b] > max_len) max_len = lens[b];
+                                offs[b] + skip, keep, skip, 0u};
+                    if (keep > max_keep) max_keep = keep;
                 }
             }
             for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
@@ -1606,22 +1772,24 @@ public:
                 encode_fp8_linear(s_ds_ctx_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, B_tot);
                 mm_enc_barrier(ctx_);
                 if (ds_cfg_.use_rag3d_r8 && B_slots >= 2u) {
-                    struct { uint32_t n_slots, ml; float eps, rope_base; } ip{
-                        B_slots, (uint32_t)ml, ErnieConfig::RMS_EPS, ds_cfg_.rope_base
+                    struct { uint32_t n_slots, ml; float eps, rope_base; uint32_t ctx_mask; } ip{
+                        B_slots, (uint32_t)ml, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
                     };
                     bind_and_dispatch(pso_hca_kv_inj_rag_r8_,
                                       {s_kv_tmp_.gpu_addr, a.kv_norm.gpu_addr, s_rag_inj_desc_.gpu_addr},
-                                      &ip, sizeof(ip), max_len, 1, B_slots, 256);
+                                      &ip, sizeof(ip), max_keep, 1, B_slots, 256);
                 } else {
                     for (uint32_t b = 0; b < B_slots; ++b) {
                         auto& dss = ds_kv_[slots[b]];
-                        struct { uint32_t B, start_pos; float eps, rope_base; } hp{
-                            lens[b], 0u, ErnieConfig::RMS_EPS, ds_cfg_.rope_base
+                        uint32_t keep = std::min<uint32_t>(lens[b], 256u);
+                        uint32_t skip = lens[b] - keep;
+                        struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                            keep, skip, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
                         };
                         bind_and_dispatch(pso_hca_kv_,
-                                          {s_kv_tmp_.gpu_addr + (uint64_t)offs[b] * 512ull * 2ull,
+                                          {s_kv_tmp_.gpu_addr + (uint64_t)(offs[b] + skip) * 512ull * 2ull,
                                            a.kv_norm.gpu_addr, dss.ctx_kv[ml].gpu_addr},
-                                          &hp, sizeof(hp), lens[b], 1, 1, 256);
+                                          &hp, sizeof(hp), keep, 1, 1, 256);
                     }
                 }
                 mm_enc_barrier(ctx_);
@@ -2124,12 +2292,13 @@ public:
 
     // Convenience non-cached prefill for tests (slot 0, greedy)
     int32_t prefill(const std::vector<int32_t>& prompt_ids, bool for_dspark = false) {
-        reset_slot(0);
         size_t n = prompt_ids.size();
+        ensure_slot_capacity(0, (uint32_t)std::min<size_t>(max_ctx_, n + 64u), true);
+        reset_slot(0);
         size_t off = 0;
         int32_t next_tok = -1;
-        uint32_t max_ch = std::max(512u, std::min(MAX_CHUNK, ds_cfg_.pf_chunk));
         while (off < n) {
+            uint32_t max_ch = adaptive_pf_chunk(ds_cfg_.pf_chunk, off);
             uint32_t chunk = (uint32_t)std::min<size_t>(max_ch, n - off);
             bool is_last = (off + chunk == n);
             next_tok = forward_tokens_slot(0, prompt_ids.data() + off, chunk, is_last, -1, nullptr,
@@ -2777,7 +2946,7 @@ public:
 
         double ms_mhc_c = time_fn([&]() { encode_mhc_collapse(s_hc_a_.gpu_addr, l1.attn_hc, l1.attn_norm.gpu_addr, 1u); });
         double ms_mhc_e = time_fn([&]() { encode_mhc_expand(s_branch_out_.gpu_addr, s_hc_a_.gpu_addr, s_hc_b_.gpu_addr, 1u); });
-        double ms_hca   = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], 1u, pos); });
+        double ms_hca   = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], kv_[0].local_mask, 1u, pos); });
         double ms_mla   = time_fn([&]() { encode_mla_attn(l7.mla, kv_[0].mla[7], 1u, pos); });
         double ms_l0mlp = time_fn([&]() { encode_dense_mlp(l0.dense_mlp, 1u); });
         double ms_moe   = time_fn([&]() { encode_latent_moe(l1.moe, 1u); });
@@ -2814,7 +2983,7 @@ public:
         const LayerWeights& l1 = w_.layers[1];
         const LayerWeights& l7 = w_.layers[7];
         double ms_mhc  = time_fn([&]() { encode_mhc_collapse(s_hc_a_.gpu_addr, l1.attn_hc, l1.attn_norm.gpu_addr, 7u); encode_mhc_expand(s_branch_out_.gpu_addr, s_hc_a_.gpu_addr, s_hc_b_.gpu_addr, 7u); });
-        double ms_hca  = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], 7u, pos); });
+        double ms_hca  = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], kv_[0].local_mask, 7u, pos); });
         double ms_mla  = time_fn([&]() { encode_mla_attn(l7.mla, kv_[0].mla[7], 7u, pos); });
         double ms_moe  = time_fn([&]() { encode_latent_moe(l1.moe, 7u); });
         double ms_head = time_fn([&]() { encode_head_and_argmax(s_hc_a_.gpu_addr, 7u, false); });
@@ -2864,8 +3033,8 @@ public:
                 encode_fp8_linear(s_qr_.gpu_addr, a.o_gate, s_o_gate_.gpu_addr, B);
             });
             double t_hca_sdpa = time_fn([&]() {
-                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } ap{
-                    B, pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; uint32_t local_mask; } ap{
+                    B, pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, kv_[0].local_mask
                 };
                 bind_and_dispatch(pso_hca_sdpa_fast_,
                                   {s_q_.gpu_addr, c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
@@ -2902,10 +3071,10 @@ public:
 
             double t_mhc_c = time_fn([&]() { encode_mhc_collapse(s_hc_a_.gpu_addr, l1.attn_hc, l1.attn_norm.gpu_addr, B); }, 3);
             double t_mhc_e = time_fn([&]() { encode_mhc_expand(s_branch_out_.gpu_addr, s_hc_a_.gpu_addr, s_hc_b_.gpu_addr, B); }, 3);
-            double t_hca_tot = time_fn([&]() { encode_hca_attn(ha, kv_[0].hca[1], B, test_pos); }, 3);
+            double t_hca_tot = time_fn([&]() { encode_hca_attn(ha, kv_[0].hca[1], kv_[0].local_mask, B, test_pos); }, 3);
             double t_hca_sdpa = time_fn([&]() {
-                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } ap{
-                    B, test_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; uint32_t local_mask; } ap{
+                    B, test_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, kv_[0].local_mask
                 };
                 bind_and_dispatch(pso_hca_sdpa_r5_,
                                   {s_q_.gpu_addr, kv_[0].hca[1].local_kv.gpu_addr, kv_[0].hca[1].pooled_kv.gpu_addr, ha.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
@@ -3102,7 +3271,7 @@ public:
                 encode_mhc_collapse(s_hc_a_.gpu_addr, l1.attn_hc, l1.attn_norm.gpu_addr, B);
                 encode_mhc_expand(s_branch_out_.gpu_addr, s_hc_a_.gpu_addr, s_hc_b_.gpu_addr, B);
             }, 3);
-            double t_hca = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], B, kv_[0].seq_len); }, 3);
+            double t_hca = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], kv_[0].local_mask, B, kv_[0].seq_len); }, 3);
             double t_mla = time_fn([&]() { encode_mla_attn(l7.mla, kv_[0].mla[7], B, kv_[0].seq_len); }, 3);
             double t_moe = time_fn([&]() { encode_latent_moe(l1.moe, B); }, 3);
             double t_hd  = time_fn([&]() { encode_head_and_argmax(s_hc_a_.gpu_addr, B, true); }, 3);
@@ -3125,10 +3294,10 @@ public:
                 encode_mhc_collapse(s_hc_a_.gpu_addr, l1.attn_hc, l1.attn_norm.gpu_addr, B);
                 encode_mhc_expand(s_branch_out_.gpu_addr, s_hc_a_.gpu_addr, s_hc_b_.gpu_addr, B);
             }, 2);
-            double t_hca_tot = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], B, test_pos); }, 2);
+            double t_hca_tot = time_fn([&]() { encode_hca_attn(l1.hca, kv_[0].hca[1], kv_[0].local_mask, B, test_pos); }, 2);
             double t_hca_sdpa = time_fn([&]() {
-                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } ap{
-                    B, test_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; uint32_t local_mask; } ap{
+                    B, test_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, kv_[0].local_mask
                 };
                 bind_and_dispatch(pso_hca_sdpa_r5_,
                                   {s_q_.gpu_addr, kv_[0].hca[1].local_kv.gpu_addr, kv_[0].hca[1].pooled_kv.gpu_addr, l1.hca.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
@@ -3250,8 +3419,8 @@ public:
                 }
                 double th[2], tm[2];
                 for (int mode : {0, 1}) {
-                    struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } hap{
-                        B, pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                    struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; uint32_t local_mask; } hap{
+                        B, pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, 1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, kv_[0].local_mask
                     };
                     th[mode] = time_fn([&]() {
                         MMPipeline* pso = (mode == 0) ? pso_hca_sdpa_r5_ : pso_hca_sdpa_8sg128_r9_;
@@ -3509,19 +3678,20 @@ private:
     MetalArena* kv_arena_ = nullptr;
     MetalArena* slot_arenas_[MAX_SLOTS] = {};
     bool slot_allocated_[MAX_SLOTS] = {};
-    MetalArena* p_arena_ = nullptr;
+    size_t prefix_cache_bytes_ = 0;
+    size_t kv_budget_bytes_ = 240ull << 30;
     uint32_t pending_pf_ds_n_[MAX_SLOTS] = {};
     uint32_t num_slots_ = MAX_SLOTS;
-    uint32_t max_ctx_ = 20480u;
+    uint32_t max_ctx_ = DEFAULT_MAX_CTX;
     ErnieWeights w_;
     KVCacheSlot kv_[MAX_SLOTS];
     DSparkCacheSlot ds_kv_[MAX_SLOTS];
-    std::deque<std::unique_ptr<PrefixSnapshot>> prefix_cache_;
+    std::deque<std::shared_ptr<PrefixSnapshot>> prefix_cache_;
     std::vector<int32_t> pending_snap_tokens_[MAX_SLOTS];
     uint32_t pending_snap_len_[MAX_SLOTS] = {};
     bool pending_snap_ds_[MAX_SLOTS] = {};
     int32_t pending_snap_ftok_[MAX_SLOTS] = {};
-    const PrefixSnapshot* pending_restore_snap_[MAX_SLOTS] = {};
+    std::shared_ptr<PrefixSnapshot> pending_restore_snap_[MAX_SLOTS];
     uint32_t pending_restore_len_[MAX_SLOTS] = {};
     bool pending_restore_ds_[MAX_SLOTS] = {};
     uint32_t live_exact_len_[MAX_SLOTS] = {};
@@ -3618,7 +3788,7 @@ private:
     Slice s_moe_inv_sorted_;
     Slice s_rag_hca_desc_, s_rag_mla_desc_, s_rag_ds_desc_, s_rag_inj_desc_;
 
-    struct HcaRagDescHost { uint64_t local_kv, pooled_kv, comp_kv, comp_gate; uint32_t row_off, row_len, start_pos, pad; };
+    struct HcaRagDescHost { uint64_t local_kv, pooled_kv, comp_kv, comp_gate; uint32_t row_off, row_len, start_pos, local_mask; };
     struct MlaRagDescHost { uint64_t kv_cache, kpe_cache, idx_k_cache; uint32_t row_off, row_len, start_pos, sparse_len; };
     struct DsInjDescHost  { uint64_t src_tap, ctx_kv0, ctx_kv1, ctx_kv2; uint32_t row_off, row_len, ctx_off, pad; };
     struct DsAttnDescHost { uint64_t ctx_kv; uint32_t row_off, ctx_len; };
@@ -3656,7 +3826,7 @@ private:
         size_t sz_ik = align256(B * 128 * 2);
         size_t sz_iq = align256(B * 64 * 128 * 2);
         size_t sz_iw = align256(B * 64 * 2);
-        size_t sz_is = align256(std::max<size_t>(B * (size_t)max_ctx * sizeof(float), B * 64 * 512 * 2));
+        size_t sz_is = align256(std::max<size_t>(IDX_SCORES_CAP_FLOATS * sizeof(float), B * 64 * 512 * 2));
         size_t sz_si = align256(B * (ErnieConfig::IDX_TOPK + ErnieConfig::WINDOW_SIZE) * sizeof(int32_t));
         // Note: MLA s_mla_o_abs_ aliases s_mla_idx_scores_ (strictly disjoint: idx_scores dies at topk before SDPA!)
         // and MLA s_attn_out_ (B*16384*2) & s_vha_out_ (B*16384*2) live inside HCA's sz_ao+sz_vo!
@@ -3777,59 +3947,107 @@ private:
         s_rag_inj_desc_     = a.alloc((size_t)MAX_SLOTS * sizeof(DsInjDescHost));
     }
 
+    void encode_copy_ring_rows(const Slice& src, uint32_t src_mask,
+                               const Slice& dst, uint32_t dst_mask,
+                               uint32_t first_pos, uint32_t count, size_t row_bytes) {
+        uint32_t cur = first_pos;
+        uint32_t rem = count;
+        while (rem > 0u) {
+            uint32_t si = cur & src_mask;
+            uint32_t di = cur & dst_mask;
+            uint32_t s_avail = (src_mask + 1u) - si;
+            uint32_t d_avail = (dst_mask + 1u) - di;
+            uint32_t take = std::min({rem, s_avail, d_avail});
+            mm_enc_copy_buf(ctx_, src.buf, src.offset + (size_t)si * row_bytes,
+                            dst.buf, dst.offset + (size_t)di * row_bytes,
+                            (size_t)take * row_bytes);
+            cur += take;
+            rem -= take;
+        }
+    }
+
     void save_prefix_snapshot(int slot, const std::vector<int32_t>& prompt_ids, uint32_t snap_len,
                               bool with_dspark, int32_t greedy_ftok = -1, bool async_chain = false) {
-        if (!p_arena_) {
-            // Lazy GPU-resident prefix cache pool (each 20K snapshot ~ 1.1 GiB -> 4 slots = ~4.4 GiB!)
-            p_arena_ = new MetalArena(ctx_, 2ull << 30, 0, false, false);
+        if (snap_len < 128u) return;
+        const auto& kvs = kv_[slot];
+        uint32_t ring = kvs.local_ring;
+        uint32_t max_wins = (snap_len / ErnieConfig::COMPRESS_RATIO) + 2u;
+        bool save_ds = with_dspark && w_.dspark.loaded;
+
+        auto align_a = [](size_t b) -> size_t { return KVCacheSlot::align_arena(b); };
+        size_t per_hca = align_a((size_t)ring * 512u * 2u)
+                       + align_a((size_t)max_wins * 512u * 2u)
+                       + 2ull * align_a(128ull * 512u * sizeof(float));
+        size_t per_mla = align_a((size_t)snap_len * 512u * 2u)
+                       + align_a((size_t)snap_len * 64u * 2u)
+                       + align_a((size_t)snap_len * 128u * 2u);
+        size_t n_hca = 0, n_mla = 0;
+        for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
+            if (ErnieConfig::is_mla_layer(l)) ++n_mla; else ++n_hca;
         }
-        std::unique_ptr<PrefixSnapshot> snap;
-        if (prefix_cache_.size() >= MAX_PREFIX_ENTRIES) {
-            snap = std::move(prefix_cache_.front());
+        size_t snap_est = n_hca * per_hca + n_mla * per_mla;
+        if (save_ds) snap_est += (size_t)ErnieConfig::MTP_LAYERS * align_a((size_t)DSparkCacheSlot::DS_CTX_RING * 512u * 2u);
+        if (snap_est > MAX_PREFIX_BYTES) return;
+
+        // Evict LRU snapshots to stay inside MAX_PREFIX_ENTRIES, MAX_PREFIX_BYTES, and kv_budget_bytes_
+        bool evicted = false;
+        while (!prefix_cache_.empty() &&
+               (prefix_cache_.size() >= MAX_PREFIX_ENTRIES ||
+                prefix_cache_bytes_ + snap_est > MAX_PREFIX_BYTES ||
+                total_kv_bytes() + snap_est > kv_budget_bytes_)) {
+            prefix_cache_bytes_ -= prefix_cache_.front()->bytes;
             prefix_cache_.pop_front();
-        } else {
-            snap = std::make_unique<PrefixSnapshot>();
-            uint32_t cap = max_ctx_;
-            snap->cap = cap;
-            uint32_t max_wins = (cap / ErnieConfig::COMPRESS_RATIO) + 2u;
-            for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
-                if (!ErnieConfig::is_mla_layer(l)) {
-                    snap->hca_local[l]     = p_arena_->alloc((size_t)cap * 512u * 2u);
-                    snap->hca_pooled[l]    = p_arena_->alloc((size_t)max_wins * 512u * 2u);
-                    snap->hca_comp_kv[l]   = p_arena_->alloc(128ull * 512u * sizeof(float));
-                    snap->hca_comp_gate[l] = p_arena_->alloc(128ull * 512u * sizeof(float));
-                } else {
-                    snap->mla_kv[l]    = p_arena_->alloc((size_t)cap * 512u * 2u);
-                    snap->mla_kpe[l]   = p_arena_->alloc((size_t)cap * 64u * 2u);
-                    snap->mla_idx_k[l] = p_arena_->alloc((size_t)cap * 128u * 2u);
-                }
-            }
-            if (w_.dspark.loaded) {
-                for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
-                    snap->ds_ctx_kv[ml] = p_arena_->alloc((size_t)cap * 512u * 2u);
-                }
-            }
-            mm_residency_commit(ctx_);
+            evicted = true;
+        }
+        if (total_kv_bytes() + snap_est > kv_budget_bytes_) {
+            if (evicted) mm_residency_commit(ctx_);
+            return;
         }
 
+        auto snap = std::make_shared<PrefixSnapshot>();
+        size_t slab_bytes = std::min<size_t>(snap_est, (size_t)(4ull << 30));
+        snap->arena = std::make_unique<MetalArena>(ctx_, slab_bytes, snap_est, false, false);
+        snap->cap = snap_len;
+        snap->local_ring = ring;
+        for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
+            if (!ErnieConfig::is_mla_layer(l)) {
+                snap->hca_local[l]     = snap->arena->alloc((size_t)ring * 512u * 2u);
+                snap->hca_pooled[l]    = snap->arena->alloc((size_t)max_wins * 512u * 2u);
+                snap->hca_comp_kv[l]   = snap->arena->alloc(128ull * 512u * sizeof(float));
+                snap->hca_comp_gate[l] = snap->arena->alloc(128ull * 512u * sizeof(float));
+            } else {
+                snap->mla_kv[l]    = snap->arena->alloc((size_t)snap_len * 512u * 2u);
+                snap->mla_kpe[l]   = snap->arena->alloc((size_t)snap_len * 64u * 2u);
+                snap->mla_idx_k[l] = snap->arena->alloc((size_t)snap_len * 128u * 2u);
+            }
+        }
+        if (save_ds) {
+            for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
+                snap->ds_ctx_kv[ml] = snap->arena->alloc((size_t)DSparkCacheSlot::DS_CTX_RING * 512u * 2u);
+            }
+        }
+        snap->bytes = snap->arena->total_allocated_bytes();
+        mm_residency_commit(ctx_);
+
         snap->len = snap_len;
-        snap->has_ds = with_dspark && w_.dspark.loaded;
+        snap->has_ds = save_ds;
         snap->greedy_first_tok = greedy_ftok;
         snap->tokens.assign(prompt_ids.begin(), prompt_ids.begin() + snap_len);
         uint32_t n_wins = snap_len / ErnieConfig::COMPRESS_RATIO;
         uint32_t win_base = n_wins * ErnieConfig::COMPRESS_RATIO;
         uint32_t comp_rem = snap_len - win_base; // 0..127 (single contiguous range in COMP_RING=256!)
         uint32_t comp_ring_off = win_base & (KVCacheSlot::COMP_RING - 1u); // always 0 or 128!
-        const auto& kvs = kv_[slot];
+        uint32_t loc_cnt = std::min<uint32_t>(snap_len, ring);
+        uint32_t loc_first = snap_len - loc_cnt;
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
         for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
             if (!ErnieConfig::is_mla_layer(l)) {
-                size_t lb = (size_t)snap_len * 512u * 2u;
+                encode_copy_ring_rows(kvs.hca[l].local_kv, kvs.local_mask,
+                                      snap->hca_local[l], ring - 1u,
+                                      loc_first, loc_cnt, 512u * 2u);
                 size_t pb = (size_t)n_wins * 512u * 2u;
-                mm_enc_copy_buf(ctx_, kvs.hca[l].local_kv.buf, kvs.hca[l].local_kv.offset,
-                                snap->hca_local[l].buf, snap->hca_local[l].offset, lb);
                 if (pb) mm_enc_copy_buf(ctx_, kvs.hca[l].pooled_kv.buf, kvs.hca[l].pooled_kv.offset,
                                         snap->hca_pooled[l].buf, snap->hca_pooled[l].offset, pb);
                 if (comp_rem > 0u) {
@@ -3850,12 +4068,12 @@ private:
             }
         }
         if (snap->has_ds) {
-            uint32_t ds_start = (snap_len > 256u) ? (snap_len - 256u) : 0u;
-            size_t ds_off = (size_t)ds_start * 512u * 2u;
-            size_t ds_sz  = (size_t)(snap_len - ds_start) * 512u * 2u;
+            uint32_t ds_cnt = std::min<uint32_t>(snap_len, DSparkCacheSlot::DS_CTX_RING);
+            uint32_t ds_first = snap_len - ds_cnt;
             for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
-                mm_enc_copy_buf(ctx_, ds_kv_[slot].ctx_kv[ml].buf, ds_kv_[slot].ctx_kv[ml].offset + ds_off,
-                                snap->ds_ctx_kv[ml].buf, snap->ds_ctx_kv[ml].offset + ds_off, ds_sz);
+                encode_copy_ring_rows(ds_kv_[slot].ctx_kv[ml], DSparkCacheSlot::DS_CTX_MASK,
+                                      snap->ds_ctx_kv[ml], DSparkCacheSlot::DS_CTX_MASK,
+                                      ds_first, ds_cnt, 512u * 2u);
             }
         }
         mm_enc_end(ctx_);
@@ -3866,6 +4084,7 @@ private:
             mm_cmd_submit_and_wait(ctx_, nullptr);
         }
 
+        prefix_cache_bytes_ += snap->bytes;
         prefix_cache_.push_back(std::move(snap));
     }
 
@@ -3883,10 +4102,9 @@ private:
         mm_enc_begin(ctx_);
         for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
             if (!ErnieConfig::is_mla_layer(l)) {
-                size_t lo_off = (size_t)loc_start * 512u * 2u;
-                size_t lo_sz  = (size_t)loc_cnt * 512u * 2u;
-                mm_enc_copy_buf(ctx_, snap.hca_local[l].buf, snap.hca_local[l].offset + lo_off,
-                                kvs.hca[l].local_kv.buf, kvs.hca[l].local_kv.offset + lo_off, lo_sz);
+                encode_copy_ring_rows(snap.hca_local[l], snap.local_ring - 1u,
+                                      kvs.hca[l].local_kv, kvs.local_mask,
+                                      loc_start, loc_cnt, 512u * 2u);
                 size_t pb = (size_t)n_wins * 512u * 2u;
                 if (pb) mm_enc_copy_buf(ctx_, snap.hca_pooled[l].buf, snap.hca_pooled[l].offset,
                                         kvs.hca[l].pooled_kv.buf, kvs.hca[l].pooled_kv.offset, pb);
@@ -3907,13 +4125,15 @@ private:
                                 kvs.mla[l].idx_k.buf, kvs.mla[l].idx_k.offset, (size_t)cached_len * 128u * 2u);
             }
         }
-        if (with_dspark && w_.dspark.loaded && snap.has_ds) {
-            uint32_t ds_start = (cached_len > 256u) ? (cached_len - 256u) : 0u;
-            size_t ds_off = (size_t)ds_start * 512u * 2u;
-            size_t ds_sz  = (size_t)(cached_len - ds_start) * 512u * 2u;
-            for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
-                mm_enc_copy_buf(ctx_, snap.ds_ctx_kv[ml].buf, snap.ds_ctx_kv[ml].offset + ds_off,
-                                ds_kv_[slot].ctx_kv[ml].buf, ds_kv_[slot].ctx_kv[ml].offset + ds_off, ds_sz);
+        if (with_dspark && w_.dspark.loaded) {
+            if (snap.has_ds && snap.len <= cached_len + (DSparkCacheSlot::DS_CTX_RING - ErnieConfig::WINDOW_SIZE)) {
+                uint32_t ds_start = (cached_len > ErnieConfig::WINDOW_SIZE) ? (cached_len - ErnieConfig::WINDOW_SIZE) : 0u;
+                uint32_t ds_cnt = cached_len - ds_start;
+                for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
+                    encode_copy_ring_rows(snap.ds_ctx_kv[ml], DSparkCacheSlot::DS_CTX_MASK,
+                                          ds_kv_[slot].ctx_kv[ml], DSparkCacheSlot::DS_CTX_MASK,
+                                          ds_start, ds_cnt, 512u * 2u);
+                }
             }
             ds_kv_[slot].ctx_len = cached_len;
             ds_kv_[slot].pending_n = 0;
@@ -4058,13 +4278,17 @@ private:
     void commit_tree_branch1_state(int slot, uint32_t old_seq, uint32_t br1_off, uint32_t n_b1) {
         auto& kvs = kv_[slot];
         auto& dss = ds_kv_[slot];
+        uint32_t lm = kvs.local_mask;
         for (int l = 0; l < ErnieConfig::NUM_LAYERS; ++l) {
             if (!ErnieConfig::is_mla_layer(l)) {
                 auto& hc = kvs.hca[l];
                 constexpr size_t rb = 512u * 2u;
-                std::memmove((uint8_t*)hc.local_kv.cpu_ptr + (size_t)(old_seq + 1u) * rb,
-                             (uint8_t*)hc.local_kv.cpu_ptr + (size_t)(old_seq + br1_off) * rb,
-                             (size_t)n_b1 * rb);
+                for (uint32_t k = 0; k < n_b1; ++k) {
+                    uint32_t sp = (old_seq + br1_off + k) & lm;
+                    uint32_t dp = (old_seq + 1u + k) & lm;
+                    std::memcpy((uint8_t*)hc.local_kv.cpu_ptr + (size_t)dp * rb,
+                                (uint8_t*)hc.local_kv.cpu_ptr + (size_t)sp * rb, rb);
+                }
                 constexpr size_t cb = 512u * sizeof(float);
                 for (uint32_t k = 0; k < n_b1; ++k) {
                     uint32_t src_p = (old_seq + br1_off + k) & (KVCacheSlot::COMP_RING - 1u);
@@ -4254,21 +4478,28 @@ private:
     }
 
     void encode_dspark_inject_ctx(int slot, uint64_t tap_src_addr, uint32_t S, uint32_t ctx_offset) {
-        encode_fp8_linear(tap_src_addr, w_.dspark.feature_proj, s_ds_ctx_.gpu_addr, S);
+        // DSpark only attends to window_size=128; cap inject to <=256 so DS_CTX_RING=512 NEVER has a GPU TG wrap race!
+        uint32_t keep = std::min<uint32_t>(S, 256u);
+        uint32_t skip = S - keep;
+        uint64_t src_addr = tap_src_addr + (uint64_t)skip * 3ull * ErnieConfig::H * 2ull;
+        uint32_t eff_off = ctx_offset + skip;
+        encode_fp8_linear(src_addr, w_.dspark.feature_proj, s_ds_ctx_.gpu_addr, keep);
         mm_enc_barrier(ctx_);
         {
-            struct { uint32_t B, D; float eps; } rp{S, ErnieConfig::H, ErnieConfig::RMS_EPS};
+            struct { uint32_t B, D; float eps; } rp{keep, ErnieConfig::H, ErnieConfig::RMS_EPS};
             bind_and_dispatch(pso_rms_, {s_ds_ctx_.gpu_addr, w_.dspark.feature_norm.gpu_addr, s_ds_ctx_.gpu_addr},
-                              &rp, sizeof(rp), S, 1, 1, 256);
+                              &rp, sizeof(rp), keep, 1, 1, 256);
             mm_enc_barrier(ctx_);
         }
         for (int ml = 0; ml < ErnieConfig::MTP_LAYERS; ++ml) {
             const HcaAttnWeights& a = w_.dspark.layers[ml].hca;
-            encode_fp8_linear(s_ds_ctx_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, S);
+            encode_fp8_linear(s_ds_ctx_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, keep);
             mm_enc_barrier(ctx_);
-            struct { uint32_t B, start_pos; float eps, rope_base; } hp{S, ctx_offset, ErnieConfig::RMS_EPS, ds_cfg_.rope_base};
+            struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                keep, eff_off, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
+            };
             bind_and_dispatch(pso_hca_kv_, {s_kv_tmp_.gpu_addr, a.kv_norm.gpu_addr, ds_kv_[slot].ctx_kv[ml].gpu_addr},
-                              &hp, sizeof(hp), S, 1, 1, 256);
+                              &hp, sizeof(hp), keep, 1, 1, 256);
             mm_enc_barrier(ctx_);
         }
     }
@@ -4305,7 +4536,9 @@ private:
                 const HcaAttnWeights& a = w_.dspark.layers[ml].hca;
                 encode_fp8_linear(s_ds_ctx_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, S);
                 mm_enc_barrier(ctx_);
-                struct { uint32_t B, start_pos; float eps, rope_base; } hp{S, d.ctx_off, ErnieConfig::RMS_EPS, ds_cfg_.rope_base};
+                struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                    S, d.ctx_off, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
+                };
                 uint64_t dst_kv = (ml == 0) ? d.ctx_kv0 : ((ml == 1) ? d.ctx_kv1 : d.ctx_kv2);
                 bind_and_dispatch(pso_hca_kv_, {s_kv_tmp_.gpu_addr, a.kv_norm.gpu_addr, dst_kv},
                                   &hp, sizeof(hp), S, 1, 1, 256);
@@ -4314,7 +4547,9 @@ private:
             return;
         }
         {
-            struct { uint32_t n_slots, ml; float eps, rope_base; } ip{n_act, 0u, ErnieConfig::RMS_EPS, ds_cfg_.rope_base};
+            struct { uint32_t n_slots, ml; float eps, rope_base; uint32_t ctx_mask; } ip{
+                n_act, 0u, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
+            };
             bind_and_dispatch(pso_ds_gather_tap_rag_r8_, {s_tap_h_.gpu_addr, s_rag_inj_desc_.gpu_addr},
                               &ip, sizeof(ip), 12u, max_n, n_act, 256);
             mm_enc_barrier(ctx_);
@@ -4331,7 +4566,9 @@ private:
             const HcaAttnWeights& a = w_.dspark.layers[ml].hca;
             encode_fp8_linear(s_ds_ctx_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, total_S);
             mm_enc_barrier(ctx_);
-            struct { uint32_t n_slots, ml; float eps, rope_base; } ip{n_act, (uint32_t)ml, ErnieConfig::RMS_EPS, ds_cfg_.rope_base};
+            struct { uint32_t n_slots, ml; float eps, rope_base; uint32_t ctx_mask; } ip{
+                n_act, (uint32_t)ml, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
+            };
             bind_and_dispatch(pso_hca_kv_inj_rag_r8_,
                               {s_kv_tmp_.gpu_addr, a.kv_norm.gpu_addr, s_rag_inj_desc_.gpu_addr},
                               &ip, sizeof(ip), max_n, 1, n_act, 256);
@@ -4356,13 +4593,15 @@ private:
         encode_fp8_linear(s_qr_.gpu_addr, a.o_gate, s_o_gate_.gpu_addr, L);
         mm_enc_barrier(ctx_);
         {
-            struct { uint32_t B, start_pos; float eps, rope_base; } hp{L, ctx_len, ErnieConfig::RMS_EPS, ds_cfg_.rope_base};
+            struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                L, ctx_len, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
+            };
             bind_and_dispatch(pso_hca_q_, {s_q_.gpu_addr}, &hp, sizeof(hp), 64, L, 1, 256);
             mm_enc_barrier(ctx_);
         }
         {
-            struct { uint32_t L, ctx_len, window_size; float scale, rope_base; } ap{
-                L, ctx_len, ds_cfg_.window_size, 1.0f / std::sqrt(512.0f), ds_cfg_.rope_base
+            struct { uint32_t L, ctx_len, window_size; float scale, rope_base; uint32_t ctx_mask; } ap{
+                L, ctx_len, ds_cfg_.window_size, 1.0f / std::sqrt(512.0f), ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
             };
             bind_and_dispatch(pso_ds_sdpa_fast_,
                               {s_q_.gpu_addr, ctx_kv_buf.gpu_addr, s_ds_blk_kv_.gpu_addr,
@@ -4394,8 +4633,9 @@ private:
                 descs[b] = {ds_kv_[slots[b]].ctx_kv[ml].gpu_addr, b * L_per_slot, ds_kv_[slots[b]].ctx_len};
             }
         }
-        struct { uint32_t n_slots, L, window_size; float eps, rope_base, scale; } dp{
-            B_slots, L_per_slot, ds_cfg_.window_size, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, 1.0f / std::sqrt(512.0f)
+        struct { uint32_t n_slots, L, window_size; float eps, rope_base, scale; uint32_t ctx_mask; } dp{
+            B_slots, L_per_slot, ds_cfg_.window_size, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, 1.0f / std::sqrt(512.0f),
+            DSparkCacheSlot::DS_CTX_MASK
         };
 
         encode_fp8_linear(s_norm_x_.gpu_addr, a.wq_a, s_qr_.gpu_addr, B_tot);
@@ -4435,7 +4675,9 @@ private:
             for (uint32_t b = 0; b < B_slots; ++b) {
                 uint32_t cl = ds_kv_[slots[b]].ctx_len;
                 uint32_t off = b * L_per_slot;
-                struct { uint32_t B, start_pos; float eps, rope_base; } hp{L_per_slot, cl, ErnieConfig::RMS_EPS, ds_cfg_.rope_base};
+                struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                    L_per_slot, cl, ErnieConfig::RMS_EPS, ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
+                };
                 bind_and_dispatch(pso_hca_q_, {s_q_.gpu_addr + (uint64_t)off * 32768ull * 2ull},
                                   &hp, sizeof(hp), 64, L_per_slot, 1, 256);
             }
@@ -4450,8 +4692,8 @@ private:
             for (uint32_t b = 0; b < B_slots; ++b) {
                 uint32_t cl = ds_kv_[slots[b]].ctx_len;
                 uint32_t off = b * L_per_slot;
-                struct { uint32_t L, ctx_len, window_size; float scale, rope_base; } ap{
-                    L_per_slot, cl, ds_cfg_.window_size, 1.0f / std::sqrt(512.0f), ds_cfg_.rope_base
+                struct { uint32_t L, ctx_len, window_size; float scale, rope_base; uint32_t ctx_mask; } ap{
+                    L_per_slot, cl, ds_cfg_.window_size, 1.0f / std::sqrt(512.0f), ds_cfg_.rope_base, DSparkCacheSlot::DS_CTX_MASK
                 };
                 bind_and_dispatch(pso_ds_sdpa_fast_,
                                   {s_q_.gpu_addr + (uint64_t)off * 32768ull * 2ull,
@@ -4476,7 +4718,8 @@ private:
         mm_enc_barrier(ctx_);
     }
 
-    void encode_hca_attn(const HcaAttnWeights& a, const HcaLayerCache& c, uint32_t B, uint32_t start_pos, uint32_t br1_off = 0u) {
+    void encode_hca_attn(const HcaAttnWeights& a, const HcaLayerCache& c, uint32_t local_mask,
+                         uint32_t B, uint32_t start_pos, uint32_t br1_off = 0u) {
         encode_fp8_linear(s_norm_x_.gpu_addr, a.wq_a, s_qr_.gpu_addr, B);
         encode_fp8_linear(s_norm_x_.gpu_addr, a.wkv, s_kv_tmp_.gpu_addr, B);
         if (a.has_compressor) {
@@ -4491,9 +4734,13 @@ private:
                               &rp, sizeof(rp), B, 1, 1, 256);
         }
         {
-            struct { uint32_t B, start_pos; float eps, rope_base; } hp{B, start_pos, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA};
+            struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                B, start_pos, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA, local_mask
+            };
             if (br1_off > 0u) {
-                struct { uint32_t B, start_pos, br1_off; float eps, rope_base; } tp{B, start_pos, br1_off, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA};
+                struct { uint32_t B, start_pos, br1_off; float eps, rope_base; uint32_t local_mask; } tp{
+                    B, start_pos, br1_off, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA, local_mask
+                };
                 bind_and_dispatch(pso_hca_kv_tree_, {s_kv_tmp_.gpu_addr, a.kv_norm.gpu_addr, c.local_kv.gpu_addr},
                                   &tp, sizeof(tp), B, 1, 1, 256);
             } else {
@@ -4555,9 +4802,13 @@ private:
         mm_enc_barrier(ctx_);
 
         {
-            struct { uint32_t B, start_pos; float eps, rope_base; } hp{B, start_pos, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA};
+            struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                B, start_pos, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA, local_mask
+            };
             if (br1_off > 0u) {
-                struct { uint32_t B, start_pos, br1_off; float eps, rope_base; } tp{B, start_pos, br1_off, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA};
+                struct { uint32_t B, start_pos, br1_off; float eps, rope_base; uint32_t local_mask; } tp{
+                    B, start_pos, br1_off, ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA, local_mask
+                };
                 bind_and_dispatch(pso_hca_q_tree_, {s_q_.gpu_addr}, &tp, sizeof(tp), 64, B, 1, 256);
             } else {
                 bind_and_dispatch(pso_hca_q_, {s_q_.gpu_addr}, &hp, sizeof(hp), 64, B, 1, 256);
@@ -4565,14 +4816,14 @@ private:
             mm_enc_barrier(ctx_);
         }
         {
-            struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } ap{
+            struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; uint32_t local_mask; } ap{
                 B, start_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO,
-                1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, local_mask
             };
             if (br1_off > 0u) {
-                struct { uint32_t B, start_pos, win, ratio, br1_off; float scale, rope_base; } tap{
+                struct { uint32_t B, start_pos, win, ratio, br1_off; float scale, rope_base; uint32_t local_mask; } tap{
                     B, start_pos, ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO, br1_off,
-                    1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                    1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, local_mask
                 };
                 bind_and_dispatch(pso_hca_sdpa_tree_,
                                   {s_q_.gpu_addr, c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, a.attn_sink.gpu_addr, s_attn_out_.gpu_addr},
@@ -4621,9 +4872,10 @@ private:
         if (use_rag) {
             HcaRagDescHost* descs = (HcaRagDescHost*)s_rag_hca_desc_.cpu_ptr + (size_t)l * MAX_SLOTS;
             for (uint32_t b = 0; b < B_slots; ++b) {
-                const auto& c = kv_[slots[b]].hca[l];
+                const auto& kvs = kv_[slots[b]];
+                const auto& c = kvs.hca[l];
                 descs[b] = {c.local_kv.gpu_addr, c.pooled_kv.gpu_addr, c.comp_kv.gpu_addr, c.comp_gate.gpu_addr,
-                            offs[b], k_per_slot[b], pos[b], 0u};
+                            offs[b], k_per_slot[b], pos[b], kvs.local_mask};
             }
         }
         struct {
@@ -4655,9 +4907,12 @@ private:
                               &hp_rag, sizeof(hp_rag), max_kb, 1, B_slots, 256);
         } else {
             for (uint32_t b = 0; b < B_slots; ++b) {
-                const auto& c = kv_[slots[b]].hca[l];
+                const auto& kvs = kv_[slots[b]];
+                const auto& c = kvs.hca[l];
                 uint32_t off = offs[b], kb = k_per_slot[b];
-                struct { uint32_t B, start_pos; float eps, rope_base; } hp{kb, pos[b], ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA};
+                struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                    kb, pos[b], ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA, kvs.local_mask
+                };
                 bind_and_dispatch(pso_hca_kv_,
                                   {s_kv_tmp_.gpu_addr + (uint64_t)off * 512ull * 2ull, a.kv_norm.gpu_addr, c.local_kv.gpu_addr},
                                   &hp, sizeof(hp), kb, 1, 1, 256);
@@ -4730,7 +4985,9 @@ private:
         } else {
             for (uint32_t b = 0; b < B_slots; ++b) {
                 uint32_t off = offs[b], kb = k_per_slot[b];
-                struct { uint32_t B, start_pos; float eps, rope_base; } hp{kb, pos[b], ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA};
+                struct { uint32_t B, start_pos; float eps, rope_base; uint32_t local_mask; } hp{
+                    kb, pos[b], ErnieConfig::RMS_EPS, ErnieConfig::HCA_ROPE_THETA, kv_[slots[b]].local_mask
+                };
                 bind_and_dispatch(pso_hca_q_, {s_q_.gpu_addr + (uint64_t)off * 32768ull * 2ull},
                                   &hp, sizeof(hp), 64, kb, 1, 256);
             }
@@ -4747,11 +5004,12 @@ private:
                               &hp_rag, sizeof(hp_rag), 4, max_kb, B_slots, 128);
         } else {
             for (uint32_t b = 0; b < B_slots; ++b) {
-                const auto& c = kv_[slots[b]].hca[l];
+                const auto& kvs = kv_[slots[b]];
+                const auto& c = kvs.hca[l];
                 uint32_t off = offs[b], kb = k_per_slot[b];
-                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; } ap{
+                struct { uint32_t B, start_pos, win, ratio; float scale, rope_base; uint32_t local_mask; } ap{
                     kb, pos[b], ErnieConfig::WINDOW_SIZE, ErnieConfig::COMPRESS_RATIO,
-                    1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA
+                    1.0f / std::sqrt(512.0f), ErnieConfig::HCA_ROPE_THETA, kvs.local_mask
                 };
                 if (kb >= 16u) {
                     bind_and_dispatch(pso_hca_sdpa_r5_,
@@ -4855,26 +5113,40 @@ private:
             mm_enc_barrier(ctx_);
         }
         if (use_sparse) {
-            struct { uint32_t B, start_pos, max_S, window; float inv_sqrt_hd; } sp{
-                B, start_pos, end_S, ErnieConfig::WINDOW_SIZE, 1.0f / std::sqrt(64.0f * 128.0f)
-            };
-            if (B >= 8u) {
-                bind_and_dispatch(pso_idx_score_r5_,
-                                  {s_mla_idx_q_.gpu_addr, c.idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
-                                  &sp, sizeof(sp), (end_S + 31u) >> 5, (B + 15u) >> 4, 1, 256);
-            } else {
-                bind_and_dispatch(pso_idx_score_nax_v2_,
-                                  {s_mla_idx_q_.gpu_addr, c.idx_k.gpu_addr, s_mla_idx_w_.gpu_addr, s_mla_idx_scores_.gpu_addr},
-                                  &sp, sizeof(sp), (end_S + 63u) >> 6, B, 1, 128);
-            }
-            mm_enc_barrier(ctx_);
+            // Tiled MLA Indexer (score + radix8 topk) bounded strictly inside fixed 512 MiB s_mla_idx_scores_!
+            // For end_S <= 26,214: sub_cap >= MAX_CHUNK -> 1 single pass (0 overhead on 4K/16K/20K!).
+            uint32_t sub_cap = (uint32_t)std::max<uint64_t>(1ull, IDX_SCORES_CAP_FLOATS / (uint64_t)end_S);
+            if (sub_cap >= 16u) sub_cap &= ~15u;
+            constexpr uint32_t SPARSE_OUT = ErnieConfig::IDX_TOPK + ErnieConfig::WINDOW_SIZE;
+            for (uint32_t row = 0u; row < B; row += sub_cap) {
+                uint32_t sub_B = std::min(sub_cap, B - row);
+                uint32_t sub_start = start_pos + row;
+                uint32_t sub_end_S = sub_start + sub_B;
+                struct { uint32_t B, start_pos, max_S, window; float inv_sqrt_hd; } sp{
+                    sub_B, sub_start, sub_end_S, ErnieConfig::WINDOW_SIZE, 1.0f / std::sqrt(64.0f * 128.0f)
+                };
+                uint64_t q_addr = s_mla_idx_q_.gpu_addr + (uint64_t)row * 64ull * 128ull * 2ull;
+                uint64_t w_addr = s_mla_idx_w_.gpu_addr + (uint64_t)row * 64ull * 2ull;
+                if (sub_B >= 8u || (sub_B >= 4u && sub_end_S > 32768u)) {
+                    bind_and_dispatch(pso_idx_score_r5_,
+                                      {q_addr, c.idx_k.gpu_addr, w_addr, s_mla_idx_scores_.gpu_addr},
+                                      &sp, sizeof(sp), (sub_end_S + 31u) >> 5, (sub_B + 15u) >> 4, 1, 256);
+                } else {
+                    bind_and_dispatch(pso_idx_score_nax_v2_,
+                                      {q_addr, c.idx_k.gpu_addr, w_addr, s_mla_idx_scores_.gpu_addr},
+                                      &sp, sizeof(sp), (sub_end_S + 63u) >> 6, sub_B, 1, 128);
+                }
+                mm_enc_barrier(ctx_);
 
-            struct { uint32_t B, start_pos, max_S, topk, window; } tp{
-                B, start_pos, end_S, ErnieConfig::IDX_TOPK, ErnieConfig::WINDOW_SIZE
-            };
-            bind_and_dispatch(pso_mla_idx_topk_r8_, {s_mla_idx_scores_.gpu_addr, s_mla_sel_idx_.gpu_addr},
-                              &tp, sizeof(tp), B, 1, 1, 256);
-            mm_enc_barrier(ctx_);
+                struct { uint32_t B, start_pos, max_S, topk, window; } tp{
+                    sub_B, sub_start, sub_end_S, ErnieConfig::IDX_TOPK, ErnieConfig::WINDOW_SIZE
+                };
+                bind_and_dispatch(pso_mla_idx_topk_r8_,
+                                  {s_mla_idx_scores_.gpu_addr,
+                                   s_mla_sel_idx_.gpu_addr + (uint64_t)row * SPARSE_OUT * sizeof(int32_t)},
+                                  &tp, sizeof(tp), sub_B, 1, 1, 256);
+                mm_enc_barrier(ctx_);
+            }
         }
 
         {
@@ -5050,36 +5322,72 @@ private:
         mm_enc_barrier(ctx_);
 
         if (any_sparse) {
-            for (uint32_t b = 0; b < B_slots; ++b) {
-                uint32_t off = offs[b], kb = k_per_slot[b];
-                if (pos[b] + kb <= SPARSE_THRESH) continue;
-                const auto& c = kv_[slots[b]].mla[l];
-                uint32_t end_S = pos[b] + kb;
-                struct { uint32_t B, start_pos, max_S, window; float inv_sqrt_hd; } sp{
-                    kb, pos[b], end_S, ErnieConfig::WINDOW_SIZE, 1.0f / std::sqrt(64.0f * 128.0f)
-                };
-                bind_and_dispatch(pso_idx_score_nax_v2_,
-                                  {s_mla_idx_q_.gpu_addr + (uint64_t)off * 64ull * 128ull * 2ull,
-                                   c.idx_k.gpu_addr,
-                                   s_mla_idx_w_.gpu_addr + (uint64_t)off * 64ull * 2ull,
-                                   s_mla_idx_scores_.gpu_addr + (uint64_t)off * max_ctx_ * sizeof(float)},
-                                  &sp, sizeof(sp), (end_S + 63u) >> 6, kb, 1, 128);
-            }
-            mm_enc_barrier(ctx_);
+            // Dynamic wave-packed MLA Indexer bounded strictly inside fixed 512 MiB s_mla_idx_scores_!
+            struct IdxJob {
+                uint32_t slot_b, row_in_slot, sub_B, start_pos, end_S;
+                uint64_t score_off_floats;
+            };
+            std::vector<IdxJob> wave;
+            wave.reserve(B_slots);
+            uint64_t used_floats = 0ull;
+
+            auto flush_wave = [&]() {
+                if (wave.empty()) return;
+                for (const auto& j : wave) {
+                    const auto& c = kv_[slots[j.slot_b]].mla[l];
+                    uint32_t g_row = offs[j.slot_b] + j.row_in_slot;
+                    struct { uint32_t B, start_pos, max_S, window; float inv_sqrt_hd; } sp{
+                        j.sub_B, j.start_pos, j.end_S, ErnieConfig::WINDOW_SIZE, 1.0f / std::sqrt(64.0f * 128.0f)
+                    };
+                    if (j.sub_B >= 8u || (j.sub_B >= 4u && j.end_S > 32768u)) {
+                        bind_and_dispatch(pso_idx_score_r5_,
+                                          {s_mla_idx_q_.gpu_addr + (uint64_t)g_row * 64ull * 128ull * 2ull,
+                                           c.idx_k.gpu_addr,
+                                           s_mla_idx_w_.gpu_addr + (uint64_t)g_row * 64ull * 2ull,
+                                           s_mla_idx_scores_.gpu_addr + j.score_off_floats * sizeof(float)},
+                                          &sp, sizeof(sp), (j.end_S + 31u) >> 5, (j.sub_B + 15u) >> 4, 1, 256);
+                    } else {
+                        bind_and_dispatch(pso_idx_score_nax_v2_,
+                                          {s_mla_idx_q_.gpu_addr + (uint64_t)g_row * 64ull * 128ull * 2ull,
+                                           c.idx_k.gpu_addr,
+                                           s_mla_idx_w_.gpu_addr + (uint64_t)g_row * 64ull * 2ull,
+                                           s_mla_idx_scores_.gpu_addr + j.score_off_floats * sizeof(float)},
+                                          &sp, sizeof(sp), (j.end_S + 63u) >> 6, j.sub_B, 1, 128);
+                    }
+                }
+                mm_enc_barrier(ctx_);
+                for (const auto& j : wave) {
+                    uint32_t g_row = offs[j.slot_b] + j.row_in_slot;
+                    struct { uint32_t B, start_pos, max_S, topk, window; } tp{
+                        j.sub_B, j.start_pos, j.end_S, ErnieConfig::IDX_TOPK, ErnieConfig::WINDOW_SIZE
+                    };
+                    bind_and_dispatch(pso_mla_idx_topk_r8_,
+                                      {s_mla_idx_scores_.gpu_addr + j.score_off_floats * sizeof(float),
+                                       s_mla_sel_idx_.gpu_addr + (uint64_t)g_row * SPARSE_THRESH * sizeof(int32_t)},
+                                      &tp, sizeof(tp), j.sub_B, 1, 1, 256);
+                }
+                mm_enc_barrier(ctx_);
+                wave.clear();
+                used_floats = 0ull;
+            };
 
             for (uint32_t b = 0; b < B_slots; ++b) {
-                uint32_t off = offs[b], kb = k_per_slot[b];
+                uint32_t kb = k_per_slot[b];
                 if (pos[b] + kb <= SPARSE_THRESH) continue;
-                uint32_t end_S = pos[b] + kb;
-                struct { uint32_t B, start_pos, max_S, topk, window; } tp{
-                    kb, pos[b], end_S, ErnieConfig::IDX_TOPK, ErnieConfig::WINDOW_SIZE
-                };
-                bind_and_dispatch(pso_mla_idx_topk_r8_,
-                                  {s_mla_idx_scores_.gpu_addr + (uint64_t)off * max_ctx_ * sizeof(float),
-                                   s_mla_sel_idx_.gpu_addr + (uint64_t)off * SPARSE_THRESH * sizeof(int32_t)},
-                                  &tp, sizeof(tp), kb, 1, 1, 256);
+                uint32_t end_S_slot = pos[b] + kb;
+                uint32_t sub_cap = (uint32_t)std::max<uint64_t>(1ull, IDX_SCORES_CAP_FLOATS / (uint64_t)end_S_slot);
+                if (sub_cap >= 16u) sub_cap &= ~15u;
+                for (uint32_t r = 0u; r < kb; r += sub_cap) {
+                    uint32_t sub_B = std::min(sub_cap, kb - r);
+                    uint32_t sub_start = pos[b] + r;
+                    uint32_t sub_end_S = sub_start + sub_B;
+                    uint64_t need_aligned = ((uint64_t)sub_B * (uint64_t)sub_end_S + 63ull) & ~63ull;
+                    if (used_floats + need_aligned > IDX_SCORES_CAP_FLOATS) flush_wave();
+                    wave.push_back({b, r, sub_B, sub_start, sub_end_S, used_floats});
+                    used_floats += need_aligned;
+                }
             }
-            mm_enc_barrier(ctx_);
+            flush_wave();
         }
 
         if (use_rag && max_kb < 16u) {

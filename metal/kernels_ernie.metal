@@ -1513,23 +1513,17 @@ kernel void moe_combine_latent_norm_mb(
 // 6. HCA Attention (37 layers: 64Q, 1KV, head_dim=512, window=128, pool=128)
 // ============================================================================
 
-// Traditional RoPE on LAST 64 dims (448..511) with base=160000.0 (or inverse!)
+// Traditional RoPE on LAST 64 dims (448..511): YaRN for HCA (base=160000), plain RoPE for DSpark (base=8000000)!
 inline void apply_hca_rope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base, bool inverse) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = pos * inv_freq;
-    if (inverse) theta = -theta;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, inverse);
 }
 
 struct HcaPrepParams {
     uint32_t B;
     uint32_t start_pos;
     float eps;
-    float rope_base; // 160000.0
+    float rope_base; // 160000.0 (HCA YaRN) or 8000000.0 (DSpark plain)
+    uint32_t local_mask; // power-of-2 ring mask (4095/8191 for HCA, 511 for DSpark)
 };
 
 // Q weightless RMSNorm (D=512) + RoPE on last 64 dims
@@ -1593,7 +1587,7 @@ kernel void hca_kv_norm_rope_write(
         uint pair_idx = (i0 - 448u) >> 1;
         apply_hca_rope_pair(v0, v1, pair_idx, (float)(p.start_pos + b), p.rope_base, false);
     }
-    device bfloat* dst = local_kv_buf + (uint64_t)(p.start_pos + b) * 512u;
+    device bfloat* dst = local_kv_buf + (uint64_t)((p.start_pos + b) & p.local_mask) * 512u;
     dst[i0]      = (bfloat)v0;
     dst[i0 + 1u] = (bfloat)v1;
 }
@@ -1702,6 +1696,7 @@ struct HcaAttnParams {
     uint32_t compress_ratio; // 128
     float scale;             // 512^-0.5
     float rope_base;         // 160000.0
+    uint32_t local_mask;     // ring mask (4095 or 8191)
 };
 
 // Exact HCA SDPA (local window <= 128 + pooled tokens) + attn_sink + inverse RoPE!
@@ -1748,7 +1743,7 @@ kernel void hca_sdpa_invrope(
 
     for (uint idx = sg; idx < total_kv; idx += 4u) {
         device const bfloat* kvp = (idx < loc_len)
-            ? (local_kv + (uint64_t)(loc_start + idx) * 512u + lane * 16u)
+            ? (local_kv + (uint64_t)((loc_start + idx) & p.local_mask) * 512u + lane * 16u)
             : (pooled_kv + (uint64_t)(idx - loc_len) * 512u + lane * 16u);
 
         ulong2 u0 = *(device const ulong2*)(kvp);
@@ -1857,13 +1852,7 @@ kernel void vha_mix_bf16(
 // ============================================================================
 
 inline void apply_rope_trad_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = pos * inv_freq;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, false);
 }
 
 struct MlaPrepParams {
@@ -1991,7 +1980,7 @@ kernel void mla_indexer_k_norm_rope_write(
     // NeoX RoPE on first 64 dims: (buf[i], buf[i+32])
     if (tid < 32u) {
         float x0 = buf[tid], x1 = buf[tid + 32u];
-        float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)tid / 64.0f);
+        float inv_freq = ernie_rope_inv_freq(tid, p.rope_base);
         float theta = (float)pos * inv_freq;
         float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
         buf[tid]       = x0 * c - x1 * s;
@@ -2012,7 +2001,7 @@ kernel void mla_indexer_q_rope(
     if (b >= p.B) return;
     device bfloat* qp = q_idx + ((uint64_t)b * 64u + h) * 128u;
     float x0 = (float)qp[lane], x1 = (float)qp[lane + 32u];
-    float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)lane / 64.0f);
+    float inv_freq = ernie_rope_inv_freq(lane, p.rope_base);
     float theta = (float)(p.start_pos + b) * inv_freq;
     float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
     qp[lane]       = (bfloat)(x0 * c - x1 * s);

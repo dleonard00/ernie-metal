@@ -140,6 +140,57 @@ inline uint stripe_tile_id(uint tgid, uint num_tiles) {
     return col * q + min(col, r) + row;
 }
 
+// Exact ERNIE-5.5 HCA YaRN inv_freq (dims=64, base=160000.0, factor=16, orig_max_pos=65536, beta_fast=32, beta_slow=1)
+// Matches DeepseekV4RoPE (low=15, high=25, smooth linear ramp, no mscale) bit-for-bit in FP32!
+constant constexpr float ERNIE_HCA_YARN_INV_FREQ[32] = {
+    1.000000000e+00f, 6.876560450e-01f, 4.728707969e-01f, 3.251724541e-01f,
+    2.236067951e-01f, 1.537645608e-01f, 1.057371274e-01f, 7.271077484e-02f,
+    5.000000075e-02f, 3.438280150e-02f, 2.364354022e-02f, 1.625862345e-02f,
+    1.118034031e-02f, 7.688228041e-03f, 5.286856089e-03f, 3.635538509e-03f,
+    2.265624935e-03f, 1.396801323e-03f, 8.496897062e-04f, 5.080819828e-04f,
+    2.969777852e-04f, 1.681799913e-04f, 9.086784121e-05f, 4.544423064e-05f,
+    1.953124956e-05f, 5.372312899e-06f, 3.694303132e-06f, 2.540409923e-06f,
+    1.746928092e-06f, 1.201285613e-06f, 8.260713003e-07f, 5.680528830e-07f,
+};
+
+// Exact ERNIE-5.5 MLA-DSA / Indexer / DSpark plain RoPE inv_freq (dims=64, base=8000000.0, no YaRN)
+constant constexpr float ERNIE_MLA_ROPE_INV_FREQ[32] = {
+    1.000000000e+00f, 6.085250378e-01f, 3.703027070e-01f, 2.253384590e-01f,
+    1.371240914e-01f, 8.344344050e-02f, 5.077742040e-02f, 3.089933097e-02f,
+    1.880301535e-02f, 1.144210529e-02f, 6.962807383e-03f, 4.237042274e-03f,
+    2.578346292e-03f, 1.568988198e-03f, 9.547686204e-04f, 5.810005823e-04f,
+    3.535533906e-04f, 2.151460794e-04f, 1.309217769e-04f, 7.966917474e-05f,
+    4.848068784e-05f, 2.950171074e-05f, 1.795252865e-05f, 1.092456296e-05f,
+    6.647869668e-06f, 4.045395144e-06f, 2.461724080e-06f, 1.498020765e-06f,
+    9.115830721e-07f, 5.547211117e-07f, 3.375616870e-07f, 2.054147217e-07f,
+};
+
+inline float ernie_rope_inv_freq(uint pair_idx, float base) {
+    if (base == 160000.0f) return ERNIE_HCA_YARN_INV_FREQ[pair_idx];
+    if (base == 8000000.0f) return ERNIE_MLA_ROPE_INV_FREQ[pair_idx];
+    return metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
+}
+
+inline void ernie_rope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base, bool inverse) {
+    const float inv_freq = ernie_rope_inv_freq(pair_idx, base);
+    float theta = pos * inv_freq;
+    if (inverse) theta = -theta;
+    const float c = metal::precise::cos(theta);
+    const float s = metal::precise::sin(theta);
+    const float nx0 = x0 * c - x1 * s;
+    const float nx1 = x0 * s + x1 * c;
+    x0 = nx0; x1 = nx1;
+}
+
+inline float2 ernie_rope_f2(float2 xy, uint pair_idx, float pos, float base, bool inverse) {
+    const float inv_freq = ernie_rope_inv_freq(pair_idx, base);
+    float theta = pos * inv_freq;
+    if (inverse) theta = -theta;
+    const float c = metal::precise::cos(theta);
+    const float s = metal::precise::sin(theta);
+    return float2(xy.x * c - xy.y * s, xy.x * s + xy.y * c);
+}
+
 // Threadgroup reduction sum (TG <= 1024, power of 2 >= 32)
 template <int TG>
 inline float block_sum(float v, threadgroup float* buf, uint lane, uint sg) {

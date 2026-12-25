@@ -68,7 +68,7 @@ def load_ernie_tokenizer(model_dir: str) -> Any:
 
 class ErnieMetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
-                 max_ctx: int = 20480, load_dspark: bool = True):
+                 max_ctx: int = 1048576, load_dspark: bool = True):
         self.lib = ctypes.CDLL(dylib_path)
 
         self.lib.ernie_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int32]
@@ -828,7 +828,7 @@ def main():
     parser.add_argument("--metallib", default=str(Path(__file__).parent / "build" / "ernie.metallib"))
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8087)
-    parser.add_argument("--max-ctx", type=int, default=20480)
+    parser.add_argument("--max-ctx", type=int, default=1048576)
     parser.add_argument("--no-dspark", action="store_true")
     parser.add_argument("--api-key", default=os.environ.get("OMLX_API_KEY", os.environ.get("API_KEY", "")))
     args = parser.parse_args()

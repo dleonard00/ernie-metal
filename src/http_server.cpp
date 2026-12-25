@@ -932,24 +932,23 @@ public:
     }
 
     // Capacity-aware lowest-ID slot picker:
-    // - Long prompts (>4096 tok) ALWAYS pick lowest-ID full-capacity slot (slot 0!) -> zero realloc stalls!
+    // - Long prompts (>4096 tok) pick smallest already-large-enough slot first (zero realloc stalls & zero wasted 1M slots!),
+    //   then unallocated slots, then slots needing grow.
     // - Short prompts pick lowest-ID already-allocated slot first -> warm GPU pages & minimal RSS!
     uint32_t pick_free_slot(uint32_t need_ctx) {
         size_t best_idx = 0;
-        int best_rank = 999999;
+        uint64_t best_rank = UINT64_MAX;
         for (size_t i = 0; i < free_slots.size(); ++i) {
             uint32_t sid = free_slots[i];
             uint32_t cap = eng->slot_capacity((int)sid);
-            int rank = 0;
+            uint64_t rank = 0;
             if (need_ctx > ErnieEngine::LAZY_INIT_CAP) {
-                // Tier 0: already full-cap (>= need_ctx), Tier 1: unallocated (alloc once at full), Tier 2: needs grow
-                if (cap >= need_ctx) rank = (int)sid;
-                else if (cap == 0u)  rank = 1000 + (int)sid;
-                else                 rank = 2000 + (int)sid;
+                if (cap >= need_ctx) rank = ((uint64_t)cap << 10) | (uint64_t)sid;
+                else if (cap == 0u)  rank = (1ull << 40) | (uint64_t)sid;
+                else                 rank = (2ull << 40) | (uint64_t)sid;
             } else {
-                // Tier 0: already allocated (prefer 4K slots over slot 0 if possible? No, slot 0 is hot for c1!)
-                if (cap > 0u) rank = (int)sid;
-                else          rank = 1000 + (int)sid;
+                if (cap > 0u) rank = (uint64_t)sid;
+                else          rank = (1ull << 40) | (uint64_t)sid;
             }
             if (rank < best_rank) {
                 best_rank = rank;
@@ -1104,7 +1103,13 @@ public:
             }
 
             for (auto& req : single_reqs) {
-                uint32_t sid = pick_free_slot((uint32_t)req->prompt_ids.size() + 64u);
+                uint32_t need_ctx = (uint32_t)std::min<size_t>(eng->max_ctx(), req->prompt_ids.size() + 64u);
+                uint32_t sid = pick_free_slot(need_ctx);
+                if (eng->slot_capacity((int)sid) < need_ctx) {
+                    uint32_t target_cap = ErnieEngine::next_slot_tier(need_ctx, eng->max_ctx());
+                    size_t need_bytes = KVCacheSlot::estimate_bytes(target_cap, eng->has_dspark(), (sid == 0u) ? 128u : 16u);
+                    eng->reclaim_idle_slots_if_needed(free_slots, need_bytes);
+                }
                 WorkerSlot ws;
                 ws.slot = (int32_t)sid;
                 ws.temp = req->temperature;
@@ -1462,6 +1467,8 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > 128ull * 1024ull * 1024ull) return false;
+        if (buf.capacity() < content_length) buf.reserve(content_length);
         while (buf.size() < content_length) {
             ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
             if (r <= 0) return false;
@@ -1482,12 +1489,13 @@ static std::string make_health_json(ServerCtx* sc) {
     uint64_t plda = sc->worker->st_pld_accepted.load(std::memory_order_relaxed);
     double mean_em = cyc ? ((double)emit / (double)cyc) : 0.0;
     double acc_pct = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
+    double kv_gib = (double)sc->eng->total_kv_bytes() / (1024.0 * 1024.0 * 1024.0);
     char buf[768];
     snprintf(buf, sizeof(buf),
-        "{\"status\":\"ok\",\"engine\":\"ernie-metal\",\"model\":\"%s\",\"slots\":%u,\"max_ctx\":%u,"
+        "{\"status\":\"ok\",\"engine\":\"ernie-metal\",\"model\":\"%s\",\"slots\":%u,\"max_ctx\":%u,\"kv_gib\":%.3f,"
         "\"dspark\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
         "\"mean_emit\":%.3f,\"accept_pct\":%.2f,\"pld_cycles\":%llu,\"pld_accepted\":%llu}}",
-        json_escape(sc->model_name).c_str(), sc->worker->max_slots, sc->eng->max_ctx(),
+        json_escape(sc->model_name).c_str(), sc->worker->max_slots, sc->eng->max_ctx(), kv_gib,
         (unsigned long long)cyc, (unsigned long long)prop,
         (unsigned long long)acc, (unsigned long long)emit,
         mean_em, acc_pct, (unsigned long long)pldc, (unsigned long long)plda);
@@ -1539,6 +1547,14 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, To
     if (!pp.ok) {
         tg.release();
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+    }
+    if (pp.ids.size() >= sc->eng->max_ctx()) {
+        tg.release();
+        char ebuf[320];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            pp.ids.size(), sc->eng->max_ctx());
+        return send_http_json(fd, 400, "Bad Request", ebuf, req.keep_alive);
     }
 
     auto greq = std::make_shared<GenRequest>();
@@ -1737,6 +1753,14 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
         tg.release();
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
+    if (pp.ids.size() >= sc->eng->max_ctx()) {
+        tg.release();
+        char ebuf[320];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            pp.ids.size(), sc->eng->max_ctx());
+        return send_http_json(fd, 400, "Bad Request", ebuf, req.keep_alive);
+    }
 
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
@@ -1863,6 +1887,14 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     if (!pp.ok) {
         tg.release();
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+    }
+    if (pp.ids.size() >= sc->eng->max_ctx()) {
+        tg.release();
+        char ebuf[320];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Prompt length (%zu tokens) exceeds maximum context length (%u tokens).\"}}",
+            pp.ids.size(), sc->eng->max_ctx());
+        return send_http_json(fd, 400, "Bad Request", ebuf, req.keep_alive);
     }
 
     auto greq = std::make_shared<GenRequest>();
@@ -2107,7 +2139,7 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("ERNIE_MODEL_NAME") ? getenv("ERNIE_MODEL_NAME") : "ERNIE-5.5-Flash-Preview";
     std::string host       = getenv("ERNIE_HOST")       ? getenv("ERNIE_HOST")       : "0.0.0.0";
     int port               = getenv("ERNIE_PORT")       ? atoi(getenv("ERNIE_PORT")) : 8122;
-    uint32_t max_ctx       = getenv("ERNIE_MAX_CTX")    ? (uint32_t)atoi(getenv("ERNIE_MAX_CTX")) : 20480u;
+    uint32_t max_ctx       = getenv("ERNIE_MAX_CTX")    ? (uint32_t)atoi(getenv("ERNIE_MAX_CTX")) : ErnieEngine::DEFAULT_MAX_CTX;
     uint32_t slots         = getenv("ERNIE_SLOTS")      ? (uint32_t)atoi(getenv("ERNIE_SLOTS"))   : (uint32_t)ErnieEngine::MAX_SLOTS;
     bool load_dspark       = getenv("ERNIE_NO_DSPARK")  ? (atoi(getenv("ERNIE_NO_DSPARK")) == 0)  : true;
     std::string api_key    = getenv("OMLX_API_KEY")     ? getenv("OMLX_API_KEY")     : (getenv("API_KEY") ? getenv("API_KEY") : "");

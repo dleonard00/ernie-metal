@@ -1432,17 +1432,14 @@ struct HcaFlashR3Params {
     uint32_t compress_ratio;
     float scale;
     float rope_base;
+    uint32_t local_mask;
 };
 
 inline float2 apply_hca_invrope_f2(float2 v, uint pair_idx, float pos, float base) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = -pos * inv_freq;
-    float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
-    return float2(v.x * c - v.y * s, v.x * s + v.y * c);
+    return ernie_rope_f2(v, pair_idx, pos, base, true);
 }
 inline void apply_hca_invrope_pair_r3(thread float& x0, thread float& x1, uint pair_idx, float pos, float base) {
-    float2 r = apply_hca_invrope_f2(float2(x0, x1), pair_idx, pos, base);
-    x0 = r.x; x1 = r.y;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, true);
 }
 
 // Single-Pass FP16 Flash HCA NAX (eliminates 2nd PV matmul on ALL 37 HCA layers!)
@@ -1510,7 +1507,7 @@ kernel void hca_sdpa_mpp_pf_r3(
         if (tid < uint(GM_BK)) {
             const uint at = (uint)(t * GM_BK) + tid;
             int k = INVALID_KEY;
-            if (at < loc_len)           k = (int)(loc_start + at);
+            if (at < loc_len)           k = (int)((loc_start + at) & p.local_mask);
             else if (at < (uint)count)  k = -(int)(at - loc_len) - 1;
             key_at[b][tid] = k;
         }
@@ -1761,6 +1758,7 @@ struct DSparkSharedAttnParams {
     uint32_t window_size;
     float scale;
     float rope_base;
+    uint32_t ctx_mask;
 };
 
 // Grid = (8, L), TG = (256 = 8 SGs -> 8 heads share ONE KV tile load!)
@@ -1806,7 +1804,7 @@ kernel void dspark_hca_sdpa_shared(
         if (sg < cnt) {
             uint idx = base + sg;
             device const bfloat* src = (idx < n_ctx)
-                ? (ctx_kv + (uint64_t)(ctx_start + idx) * 512u + lane * 16u)
+                ? (ctx_kv + (uint64_t)((ctx_start + idx) & p.ctx_mask) * 512u + lane * 16u)
                 : (blk_kv + (uint64_t)(idx - n_ctx) * 512u + lane * 16u);
             *(threadgroup ulong2*)(&smKV[sg][lane * 16u])      = *(device const ulong2*)(src);
             *(threadgroup ulong2*)(&smKV[sg][lane * 16u + 8u]) = *(device const ulong2*)(src + 8u);
@@ -1901,7 +1899,7 @@ kernel void hca_sdpa_shared(
         if (sg < cnt) {
             uint idx = base + sg;
             device const bfloat* src = (idx < loc_len)
-                ? (local_kv + (uint64_t)(loc_start + idx) * 512u + lane * 16u)
+                ? (local_kv + (uint64_t)((loc_start + idx) & p.local_mask) * 512u + lane * 16u)
                 : (pooled_kv + (uint64_t)(idx - loc_len) * 512u + lane * 16u);
             *(threadgroup ulong2*)(&smKV[sg][lane * 16u])      = *(device const ulong2*)(src);
             *(threadgroup ulong2*)(&smKV[sg][lane * 16u + 8u]) = *(device const ulong2*)(src + 8u);
@@ -2140,7 +2138,7 @@ kernel void hca_sdpa_fast_r3(
 
     for (uint idx = sg; idx < total_kv; idx += 4u) {
         device const bfloat* kvp = (idx < loc_len)
-            ? (local_kv + (uint64_t)(loc_start + idx) * 512u + lane * 16u)
+            ? (local_kv + (uint64_t)((loc_start + idx) & p.local_mask) * 512u + lane * 16u)
             : (pooled_kv + (uint64_t)(idx - loc_len) * 512u + lane * 16u);
         ulong2 ku0 = *(device const ulong2*)(kvp), ku1 = *(device const ulong2*)(kvp + 8u);
         float4 k0 = float4(as_type<bfloat4>(ku0.x)), k1 = float4(as_type<bfloat4>(ku0.y));
@@ -2228,7 +2226,7 @@ kernel void dspark_hca_sdpa_fast_r3(
 
     for (uint idx = sg; idx < total_kv; idx += 4u) {
         device const bfloat* kvp = (idx < n_ctx)
-            ? (ctx_kv + (uint64_t)(ctx_start + idx) * 512u + lane * 16u)
+            ? (ctx_kv + (uint64_t)((ctx_start + idx) & p.ctx_mask) * 512u + lane * 16u)
             : (blk_kv + (uint64_t)(idx - n_ctx) * 512u + lane * 16u);
         ulong2 ku0 = *(device const ulong2*)(kvp), ku1 = *(device const ulong2*)(kvp + 8u);
         float4 k0 = float4(as_type<bfloat4>(ku0.x)), k1 = float4(as_type<bfloat4>(ku0.y));
@@ -2976,10 +2974,7 @@ kernel void gpu_filter_cands_sample_stage2_r3(
 
 // ---- Tree-Aware HCA & MLA Verify Kernels (br1_off > 0) ----
 inline float2 apply_hca_rope_fwd_f2(float2 v, uint pair_idx, float pos, float base) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = pos * inv_freq;
-    float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
-    return float2(v.x * c - v.y * s, v.x * s + v.y * c);
+    return ernie_rope_f2(v, pair_idx, pos, base, false);
 }
 
 struct HcaTreePrepParams {
@@ -2988,6 +2983,7 @@ struct HcaTreePrepParams {
     uint32_t br1_off;
     float eps;
     float rope_base;
+    uint32_t local_mask;
 };
 
 kernel void hca_q_norm_rope_tree_r3(
@@ -3039,7 +3035,7 @@ kernel void hca_kv_norm_rope_write_tree_r3(
         float2 r = apply_hca_rope_fwd_f2(float2(v0, v1), (i0 - 448u) >> 1, (float)lpos, p.rope_base);
         v0 = r.x; v1 = r.y;
     }
-    device bfloat* dst = local_kv_buf + (uint64_t)(p.start_pos + b) * 512u;
+    device bfloat* dst = local_kv_buf + (uint64_t)((p.start_pos + b) & p.local_mask) * 512u;
     dst[i0] = (bfloat)v0; dst[i0 + 1u] = (bfloat)v1;
 }
 
@@ -3051,6 +3047,7 @@ struct HcaTreeAttnParams {
     uint32_t br1_off;
     float scale;
     float rope_base;
+    uint32_t local_mask;
 };
 
 // Tree-Aware Fast exp2 HCA SDPA (Grid = (64, B), TG = (128))
@@ -3093,7 +3090,7 @@ kernel void hca_sdpa_tree_r3(
             uint phys = (is_br1 && idx >= n_shared)
                 ? (p.start_pos + p.br1_off + (idx - n_shared))
                 : (loc_start + idx);
-            kvp = local_kv + (uint64_t)phys * 512u + lane * 16u;
+            kvp = local_kv + (uint64_t)(phys & p.local_mask) * 512u + lane * 16u;
         } else {
             kvp = pooled_kv + (uint64_t)(idx - loc_len) * 512u + lane * 16u;
         }
@@ -3181,7 +3178,7 @@ kernel void mla_kv_norm_rope_write_tree_r3(
     kvd[i0 + 1u] = (bfloat)(v1 * inv * (float)kv_nw[i0 + 1u]);
     if (tid < 32u) {
         float x0 = (float)src[512u + tid * 2u], x1 = (float)src[512u + tid * 2u + 1u];
-        float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)tid / 64.0f);
+        float inv_freq = ernie_rope_inv_freq(tid, p.rope_base);
         float theta = (float)lpos * inv_freq;
         float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
         device bfloat* kped = kpe_cache + (uint64_t)phys * 64u;
@@ -3216,7 +3213,7 @@ kernel void mla_idx_k_norm_rope_write_tree_r3(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32u) {
         float x0 = buf[tid], x1 = buf[tid + 32u];
-        float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)tid / 64.0f);
+        float inv_freq = ernie_rope_inv_freq(tid, p.rope_base);
         float theta = (float)lpos * inv_freq;
         float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
         buf[tid] = x0 * c - x1 * s;
@@ -3238,7 +3235,7 @@ kernel void mla_q_pe_rope_tree_r3(
     uint lpos = (p.br1_off > 0u && b >= p.br1_off) ? (p.start_pos + 1u + b - p.br1_off) : (p.start_pos + b);
     device const bfloat* qh = q_full + ((uint64_t)b * 64u + h) * 256u + 192u;
     float x0 = (float)qh[lane * 2u], x1 = (float)qh[lane * 2u + 1u];
-    float inv_freq = metal::precise::pow(p.rope_base, -2.0f * (float)lane / 64.0f);
+    float inv_freq = ernie_rope_inv_freq(lane, p.rope_base);
     float theta = (float)lpos * inv_freq;
     float c = metal::precise::cos(theta), s = metal::precise::sin(theta);
     device bfloat* dst = q_pe + ((uint64_t)b * 64u + h) * 64u;

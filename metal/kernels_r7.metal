@@ -721,14 +721,7 @@ kernel void moe_mxfp4_dn_seg64_unsorted_r7(
 //    from scratch cur_kv/cur_gate[p - start_pos] -> works for ANY chunk size!
 // ============================================================================
 inline void r7_apply_hca_rope_pair(thread float& x0, thread float& x1, uint pair_idx, float pos, float base, bool inverse) {
-    float inv_freq = metal::precise::pow(base, -2.0f * (float)pair_idx / 64.0f);
-    float theta = pos * inv_freq;
-    if (inverse) theta = -theta;
-    float c = metal::precise::cos(theta);
-    float s = metal::precise::sin(theta);
-    float nx0 = x0 * c - x1 * s;
-    float nx1 = x0 * s + x1 * c;
-    x0 = nx0; x1 = nx1;
+    ernie_rope_pair(x0, x1, pair_idx, pos, base, inverse);
 }
 
 struct CompPool2SrcR7Params {
